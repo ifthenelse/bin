@@ -1,0 +1,12 @@
+# Recipe: run from the repository root:  vhs .agents/showcase/demo/demo.tape
+# Real task: rename a project folder; its Claude Code history follows.
+# hide
+export PATH="$PWD:$PATH"; source ./.agents/showcase/demo/setup-fixture.sh
+# show
+ls ~/.claude/projects
+# sleep 1s
+ai-sessions mv -y ~/Projects/old-name ~/Projects/new-name
+# sleep 1s
+ls ~/.claude/projects
+grep -ho '"cwd":"[^"]*"' ~/.claude/projects/*/*.jsonl
+# sleep 3s
