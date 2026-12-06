@@ -19,10 +19,10 @@ Execution: step-by-step (user chose "Accept once" for step 1). External writes n
 | 2 | Branding and art direction | Done | `.agents/brand-guidelines.md`; mark A + palette approved; assets in `docs/assets/` |
 | 3 | README (new draft) + LICENSE (MIT, draft) | Done | `README.md`, `LICENSE`, `.agents/product-facts.json`; install verified from a clean clone of the public repo (pre-push state); README example output omitted until the demo |
 | 4 | Demo (fixture-based recording) | Done | `docs/assets/demo.gif` (25 s, ~80 KB) embedded in README; recipe in `.agents/showcase/demo/` (re-record: `vhs .agents/showcase/demo/demo.tape` from the repo root); `ttyd` installed with approval; capture inspected, only fixture paths visible |
-| 5 | Project page under `docs/` | Pending | Pages not enabled |
-| 6 | SEO / GEO / AEO, repo About and topics | Pending | About is "Content of ~/bin" |
-| 7 | Quality checks | Pending | |
-| 8 | Launch strategy and calendar | Pending | after page is live |
-| 9 | Product Hunt / X / Reddit drafts | Pending | each its own task and approval |
+| 5 | Project page under `docs/` | Done | `docs/index.html`; live at https://ifthenelse.github.io/bin/ (Pages: main, `/docs`; `HANDOFF.md` excluded via `docs/_config.yml`) |
+| 6 | SEO / GEO / AEO, repo About and topics | Done | FAQ, `docs/llms.txt`, sitemap, robots; About text and 8 topics applied. No `og:image` yet; keyword demand unmeasured |
+| 7 | Quality checks | Done | Links, anchors, alt text, JSON-LD, private-data scan, claims checked against scripts. Not run: light-mode/desktop visual check, Lighthouse |
+| 8 | Launch strategy and calendar | Skipped | Maintainer decision 2026-12-06: no launch plan for this repo |
+| 9 | Product Hunt / X / Reddit drafts | Skipped | Maintainer decision 2026-12-06: no launch for this repo |
 
 Publishing, commits, pushes, Pages and settings changes are separate external writes.
