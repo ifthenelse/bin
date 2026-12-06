@@ -4,7 +4,7 @@
 # Usage: skills-migrate [-p project_dir] [-s session_id] [--skills a,b,c] [-h] [-v]
 set -euo pipefail
 
-VERSION="1.3.0"
+VERSION="1.4.0"
 
 usage() {
   cat <<'EOF'
@@ -23,7 +23,7 @@ Options:
   -s, --session ID    Only the session whose file name contains ID (Claude or Codex)
       --skills LIST   Skip the history scan and use these skills instead (comma or space
                       separated, a leading / is ignored, repeatable). For skills used in
-                      sessions that are not stored locally. Installed with -a claude-code.
+                      sessions that are not stored locally.
   -h, --help          Show this help message and exit
   -v, --version       Show the version and exit
 
@@ -190,20 +190,17 @@ builtin=" init review security-review code-review simplify verify run loop sched
 # shortcut: source lookup assumes ~/.agents/.skill-lock.json has .skills[name].source (undocumented); unknown sources are left as comments
 lock="$HOME/.agents/.skill-lock.json"
 cmds=()
-while IFS=$'\t' read -r _ c x name; do
+while IFS=$'\t' read -r _ _ _ name; do
   case $name in *:*) echo "# $name: plugin skill, install via its plugin manager, not npx skills"; continue ;; esac
   src=""
   [ -f "$lock" ] && src=$(jq -r --arg n "$name" '.skills[$n].source // empty' "$lock" 2>/dev/null || true)
   if [ -z "$src" ] && [[ $builtin == *" $name "* ]]; then echo "# $name: built-in Claude Code skill, nothing to install"; continue; fi
-  agents=""
-  [ "$c" -gt 0 ] && agents=" -a claude-code"
-  [ "$x" -gt 0 ] && agents="$agents -a codex"
-  if [ -n "$src" ]; then cmds+=("npx skills add $src --skill $name$agents")
-  else echo "# $name: source unknown, run: npx skills add <owner/repo> --skill $name$agents"; fi
+  if [ -n "$src" ]; then cmds+=("npx skills add $src --skill $name -p -y")
+  else echo "# $name: source unknown, run: npx skills add <owner/repo> --skill $name -p -y"; fi
 done <<< "$summary"
 
 [ ${#cmds[@]} -gt 0 ] || exit 0
-echo; echo "Project-level install commands (no -g):"; printf '  %s\n' "${cmds[@]}"; echo
+echo; echo "Project-level install commands (-p, non-interactive -y; default agents):"; printf '  %s\n' "${cmds[@]}"; echo
 read -r -p "Run them now in $proj? [y/N] " ans
 [[ $ans =~ ^[Yy]$ ]] || { echo "Skipped."; exit 0; }
 cd "$proj"; for c in "${cmds[@]}"; do echo "+ $c"; bash -c "$c"; done
