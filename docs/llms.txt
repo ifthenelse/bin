@@ -1,0 +1,17 @@
+# bin
+
+> A toolbox of small command-line scripts for macOS developers who work with Claude Code and Codex: keep agent history attached when a project folder is renamed, audit a repository against a baseline, and install the skills used in a project. MIT licensed; each script is versioned separately.
+
+## Docs
+
+- [Project page](https://ifthenelse.github.io/bin/): install, quickstart, FAQ
+- [README](https://github.com/ifthenelse/bin#readme): all scripts with requirements
+- [Source](https://github.com/ifthenelse/bin): repository
+- [Security policy](https://github.com/ifthenelse/bin/blob/main/SECURITY.md): private vulnerability reporting
+
+## Scripts
+
+- ai-sessions: move or rename a project folder and keep its Claude Code and Codex history; list and adopt orphaned sessions
+- create-code-workspace: scaffold a project or audit it for missing baseline files
+- skills-migrate: list skills used in a project's chats and print install commands
+- claude-handoff, claude-auto: start a Claude session from the previous one; pick a profile
