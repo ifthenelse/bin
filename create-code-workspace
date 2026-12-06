@@ -10,6 +10,7 @@
 # cargo init, uv) are used instead of re-implementing them.
 #
 # Changelog
+#   4.5.1  Hook step is skipped with a warning when python3 < 3.11 (no tomllib) instead of crashing.
 #   4.5.0  --version prints "<name> <version>" like every other script in ~/bin.
 #   4.4.0  restore-skills.mjs also works under Codex (no CLAUDE_* env vars): it runs there too and
 #          finds the repo root via git. Claude Code behaviour is unchanged (cloud only). No shell
@@ -32,7 +33,7 @@ set -u
 setopt extendedglob nullglob
 
 SCRIPT_NAME=${0:t}
-VERSION="4.5.0"
+VERSION="4.5.1"
 NODE_MAJOR=26
 PY_VERSION=3.13
 INSPECTOR_VERSION=2.8.0   # @modelcontextprotocol/inspector, pinned on purpose
@@ -2191,7 +2192,11 @@ ignore_missing() {
 if (( AUDIT )); then
   local -a missing hookfix chosen touched cfiles ignfix
   missing=( ${(f)"$(cd "$STAGE" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"} )
-  have python3 && hookfix=( ${(f)"$(hook_fix check)"} )
+  if python3 -I -c 'import tomllib' >/dev/null 2>&1; then
+    hookfix=( ${(f)"$(hook_fix check)"} )
+  elif have python3; then
+    warn "python3 >= 3.11 is needed to integrate the restore-skills hook (found $(python3 -c 'import sys;print("%d.%d"%sys.version_info[:2])')): hook step skipped"
+  fi
   ignfix=( ${(f)"$(ignore_missing)"} )
   npresent=$(wc -l < "$PRESENT_LOG" | tr -d ' ')
   info "Baseline files already present or equivalent: $npresent"
