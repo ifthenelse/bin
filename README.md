@@ -70,7 +70,7 @@ skills-migrate
 ## Conventions
 
 - `-h/--help` prints usage to stdout; `-v/--version` prints `<name> <version>`.
-- Existing files are never overwritten by the scaffolding script.
+- `create-code-workspace` asks before it changes an existing project.
 - Personal or private settings live outside the repository (for example in `~/.config`).
 
 ## Security
