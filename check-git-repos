@@ -1,0 +1,244 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+SCRIPT_NAME="${0:t}"
+SCRIPT_VERSION="1.0.1"
+
+RED=$'\033[31m'
+RESET=$'\033[0m'
+
+ONLY_NOT_UPDATED=0
+BASE_DIR="."
+
+print_version() {
+  print -- "${SCRIPT_NAME} ${SCRIPT_VERSION}"
+}
+
+print_help() {
+  cat <<EOF
+${SCRIPT_NAME} ${SCRIPT_VERSION}
+
+Usage:
+  ${SCRIPT_NAME} [options] [directory]
+
+Options:
+  -nU, --only-not-updates   Show only repositories that are:
+                            - ahead of remote
+                            - behind of remote
+                            - diverged
+                            - no upstream configured
+  -h, --help                Show this help
+  -v, --version             Show script version
+
+Examples:
+  ${SCRIPT_NAME}
+  ${SCRIPT_NAME} ~/Projects
+  ${SCRIPT_NAME} -nU ~/Projects
+  ${SCRIPT_NAME} --only-not-updates /Users/me/code
+EOF
+}
+
+truncate_cell() {
+  local s="$1"
+  local max=20
+
+  if (( ${#s} <= max )); then
+    print -rn -- "$s"
+  else
+    print -rn -- "${s[1,19]}…"
+  fi
+}
+
+print_separator() {
+  print -- "+----------------------+----------------------+----------------------+----------------------+"
+}
+
+print_row() {
+  local c1="$1"
+  local c2="$2"
+  local c3="$3"
+  local c4="$4"
+
+  printf "| %-20s | %-20s | %-20s | %-20s |\n" \
+    "$(truncate_cell "$c1")" \
+    "$(truncate_cell "$c2")" \
+    "$(truncate_cell "$c3")" \
+    "$(truncate_cell "$c4")"
+}
+
+print_status_row() {
+  local c1="$1"
+  local c2="$2"
+  local c3="$3"
+  local c4="$4"
+  local colorize="$5"
+
+  local t1 t2 t3 t4
+  t1="$(truncate_cell "$c1")"
+  t2="$(truncate_cell "$c2")"
+  t3="$(truncate_cell "$c3")"
+  t4="$(truncate_cell "$c4")"
+
+  if [[ "$colorize" == "1" ]]; then
+    printf "| %-20s | %-20s | %-20s | %s%-20s%s |\n" \
+      "$t1" "$t2" "$t3" "$RED" "$t4" "$RESET"
+  else
+    printf "| %-20s | %-20s | %-20s | %-20s |\n" \
+      "$t1" "$t2" "$t3" "$t4"
+  fi
+}
+
+should_show_repo() {
+  local repo_status="$1"
+
+  if (( ONLY_NOT_UPDATED == 0 )); then
+    return 0
+  fi
+
+  [[ "$repo_status" == "up to date" ]] && return 1
+  return 0
+}
+
+typeset -a REPOS
+
+scan_dir() {
+  local dir="$1"
+  local child
+
+  [[ ! -d "$dir" ]] && return
+
+  if [[ -d "$dir/.git" ]]; then
+    REPOS+=("$dir")
+    return
+  fi
+
+  for child in "$dir"/*(/N); do
+    [[ -d "$child" ]] || continue
+    scan_dir "$child"
+  done
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+    -nU|--only-not-updates)
+      ONLY_NOT_UPDATED=1
+      shift
+      ;;
+    -h|--help)
+      print_help
+      exit 0
+      ;;
+    -v|--version)
+      print_version
+      exit 0
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      print -- "Error: unknown option '$1'"
+      print -- "Use --help for usage."
+      exit 1
+      ;;
+    *)
+      BASE_DIR="$1"
+      shift
+      ;;
+  esac
+done
+
+if [[ ! -d "$BASE_DIR" ]]; then
+  print -- "Error: '$BASE_DIR' is not a directory."
+  exit 1
+fi
+
+BASE_DIR="${BASE_DIR:A}"
+scan_dir "$BASE_DIR"
+
+print_separator
+print_row "Repository" "Branch" "Upstream" "Status"
+print_separator
+
+if (( ${#REPOS[@]} == 0 )); then
+  print_row "-" "-" "-" "no repos found"
+  print_separator
+  exit 0
+fi
+
+for repo in "${REPOS[@]}"; do
+  local_path="${repo#$BASE_DIR/}"
+  [[ "$local_path" == "$repo" ]] && local_path="."
+
+  branch="$(git -C "$repo" branch --show-current 2>/dev/null || true)"
+  upstream="-"
+  repo_status=""
+  colorize=0
+
+  if [[ -z "$branch" ]]; then
+    repo_status="detached HEAD"
+    if should_show_repo "$repo_status"; then
+      print_status_row "$local_path" "-" "$upstream" "$repo_status" "$colorize"
+    fi
+    continue
+  fi
+
+  upstream="$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+  if [[ -z "$upstream" ]]; then
+    repo_status="no upstream configured"
+    upstream="-"
+    colorize=1
+
+    if should_show_repo "$repo_status"; then
+      print_status_row "$local_path" "$branch" "$upstream" "$repo_status" "$colorize"
+    fi
+    continue
+  fi
+
+  if ! git -C "$repo" fetch --quiet >/dev/null 2>&1; then
+    repo_status="fetch failed"
+    colorize=1
+
+    if should_show_repo "$repo_status"; then
+      print_status_row "$local_path" "$branch" "$upstream" "$repo_status" "$colorize"
+    fi
+    continue
+  fi
+
+  counts="$(git -C "$repo" rev-list --left-right --count HEAD...@{u} 2>/dev/null || true)"
+  ahead=0
+  behind=0
+
+  if [[ -n "$counts" ]]; then
+    IFS=$'\t ' read -r ahead behind <<< "$counts"
+  else
+    repo_status="compare failed"
+    colorize=1
+
+    if should_show_repo "$repo_status"; then
+      print_status_row "$local_path" "$branch" "$upstream" "$repo_status" "$colorize"
+    fi
+    continue
+  fi
+
+  if [[ "$ahead" == "0" && "$behind" == "0" ]]; then
+    repo_status="up to date"
+    colorize=0
+  elif [[ "$ahead" != "0" && "$behind" == "0" ]]; then
+    repo_status="ahead of ${ahead}"
+    colorize=1
+  elif [[ "$ahead" == "0" && "$behind" != "0" ]]; then
+    repo_status="behind of ${behind}"
+    colorize=1
+  else
+    repo_status="diverged ${ahead}/${behind}"
+    colorize=0
+  fi
+
+  if should_show_repo "$repo_status"; then
+    print_status_row "$local_path" "$branch" "$upstream" "$repo_status" "$colorize"
+  fi
+done
+
+print_separator

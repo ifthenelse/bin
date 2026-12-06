@@ -1,0 +1,380 @@
+#!/usr/bin/env zsh
+
+# concatenate
+# Version: 1.1.0
+
+emulate -L zsh
+setopt extended_glob null_glob
+
+readonly CONCATENATE_VERSION="1.1.0"
+
+show_help() {
+  cat <<'EOF'
+concatenate — concatenate matching files into one output file
+
+USAGE
+  concatenate <filename|glob> [directory] [options]
+
+OPTIONS
+  -r, --recursive
+      Search recursively.
+
+  -o <file>, --output=<file>
+      Set output file.
+
+  -i <glob>, --ignore=<glob>
+      Ignore matching files or relative paths.
+
+  -s, --silent
+      Do not print output to stdout.
+
+  -v, --version
+      Show version.
+
+  -h, --help
+      Show help.
+
+NOTES
+  The input filename may contain directory globs, but only its final
+  filename pattern is used.
+
+  Default directory:
+    .
+
+  Default output:
+    concatenate_<timestamp>_<pattern>.log
+
+  Existing output files are not overwritten.
+
+EXAMPLES
+  concatenate "*.ts"
+
+  concatenate "*.ts" ./src -r
+
+  concatenate "*.ts" ./src -r -i "*.test.ts"
+
+  concatenate "*.js" . \
+    -r \
+    --ignore="node_modules/*" \
+    --output="./all-js.txt"
+
+  concatenate "*.json" ~/Projects -r -s
+EOF
+}
+
+show_version() {
+  print -- "concatenate $CONCATENATE_VERSION"
+}
+
+die() {
+  print -u2 -- "concatenate: $1"
+  return "${2:-1}"
+}
+
+local input_pattern=""
+local filename_pattern=""
+local start_dir="."
+local output=""
+local output_abs=""
+local ignore_pattern=""
+
+local recursive=0
+local silent=0
+local output_created=0
+
+local arg
+
+local -a positional
+local -a files
+local -a readable_files
+
+while (( $# )); do
+  arg="$1"
+
+  case "$arg" in
+    -h|--help)
+      show_help
+      return 0
+      ;;
+
+    -v|--version)
+      show_version
+      return 0
+      ;;
+
+    -r|--recursive)
+      recursive=1
+      shift
+      ;;
+
+    -s|--silent)
+      silent=1
+      shift
+      ;;
+
+    -o|--output)
+      if (( $# < 2 )); then
+        die "$arg requires an output filename" 2
+        return $?
+      fi
+
+      output="$2"
+
+      if [[ -z "$output" ]]; then
+        die "output filename cannot be empty" 2
+        return $?
+      fi
+
+      shift 2
+      ;;
+
+    -o=*|--output=*)
+      output="${arg#*=}"
+
+      if [[ -z "$output" ]]; then
+        die "output filename cannot be empty" 2
+        return $?
+      fi
+
+      shift
+      ;;
+
+    -i|--ignore)
+      if (( $# < 2 )); then
+        die "$arg requires a filename or glob pattern" 2
+        return $?
+      fi
+
+      ignore_pattern="$2"
+
+      if [[ -z "$ignore_pattern" ]]; then
+        die "ignore pattern cannot be empty" 2
+        return $?
+      fi
+
+      shift 2
+      ;;
+
+    -i=*|--ignore=*)
+      ignore_pattern="${arg#*=}"
+
+      if [[ -z "$ignore_pattern" ]]; then
+        die "ignore pattern cannot be empty" 2
+        return $?
+      fi
+
+      shift
+      ;;
+
+    --)
+      shift
+      positional+=("$@")
+      break
+      ;;
+
+    -*)
+      print -u2 -- "concatenate: unknown option: $arg"
+      print -u2 -- "Try 'concatenate --help'."
+      return 2
+      ;;
+
+    *)
+      positional+=("$arg")
+      shift
+      ;;
+  esac
+done
+
+if (( ${#positional} == 0 )); then
+  print -u2 -- "concatenate: missing filename or glob pattern"
+  print -u2 -- "Try 'concatenate --help'."
+  return 2
+fi
+
+if (( ${#positional} > 2 )); then
+  die "too many positional arguments" 2
+  return $?
+fi
+
+input_pattern="${positional[1]}"
+
+if [[ -z "$input_pattern" ]]; then
+  die "filename or glob pattern cannot be empty" 2
+  return $?
+fi
+
+if (( ${#positional} == 2 )); then
+  start_dir="${positional[2]}"
+fi
+
+if [[ ! -e "$start_dir" ]]; then
+  die "directory does not exist: $start_dir"
+  return $?
+fi
+
+if [[ ! -d "$start_dir" ]]; then
+  die "starting path is not a directory: $start_dir"
+  return $?
+fi
+
+start_dir="${start_dir:A}"
+
+if (( recursive )) && [[ "$start_dir" == "/" ]]; then
+  die "refusing recursive search from filesystem root '/'"
+  return $?
+fi
+
+filename_pattern="${input_pattern:t}"
+
+if [[ -z "$filename_pattern" ]]; then
+  die "invalid filename pattern: $input_pattern" 2
+  return $?
+fi
+
+if [[ -z "$output" ]]; then
+  local timestamp
+  local stripped
+
+  timestamp="$(date '+%Y%m%d_%H%M%S')"
+
+  stripped="${filename_pattern//[^A-Za-z0-9]/}"
+
+  if [[ -z "$stripped" ]]; then
+    stripped="files"
+  fi
+
+  stripped="${stripped[1,8]}"
+
+  output="concatenate_${timestamp}_${stripped}.log"
+fi
+
+local output_dir="${output:h}"
+
+if [[ "$output_dir" == "$output" ]]; then
+  output_dir="."
+fi
+
+if [[ ! -d "$output_dir" ]]; then
+  die "output directory does not exist: $output_dir"
+  return $?
+fi
+
+if [[ -e "$output" ]]; then
+  print -u2 -- "concatenate: output file already exists:"
+  print -u2 -- "  ${output:A}"
+  return 1
+fi
+
+output_abs="${output:A}"
+
+if (( recursive )); then
+  files=(
+    "$start_dir"/**/${~filename_pattern}(N.)
+  )
+else
+  files=(
+    "$start_dir"/${~filename_pattern}(N.)
+  )
+fi
+
+files=( ${(on)files} )
+
+local file
+local file_abs
+local filename
+local relative_path
+
+for file in "${files[@]}"; do
+  file_abs="${file:A}"
+
+  if [[ "$file_abs" == "$output_abs" ]]; then
+    continue
+  fi
+
+  if [[ ! -f "$file" ]]; then
+    continue
+  fi
+
+  if [[ ! -r "$file" ]]; then
+    print -u2 -- "concatenate: skipping unreadable file: $file_abs"
+    continue
+  fi
+
+  if [[ -n "$ignore_pattern" ]]; then
+    filename="${file:t}"
+    relative_path="${file_abs#$start_dir/}"
+
+    if [[ "$filename" == ${~ignore_pattern} ]] ||
+       [[ "$relative_path" == ${~ignore_pattern} ]]; then
+      continue
+    fi
+  fi
+
+  readable_files+=("$file")
+done
+
+if (( ${#readable_files} == 0 )); then
+  die "no matching readable files found"
+  return $?
+fi
+
+cleanup_partial_output() {
+  if (( output_created )) && [[ -f "$output" ]]; then
+    rm -f -- "$output"
+  fi
+}
+
+: > "$output" || {
+  die "cannot create output file: ${output:A}"
+  return $?
+}
+
+output_created=1
+
+local generated_at
+
+# ISO 8601 style timestamp with timezone, e.g.
+# 2026-10-09T11:42:15+0200
+generated_at="$(date '+%Y-%m-%dT%H:%M:%S%z')"
+
+{
+  print -- "concatenate $CONCATENATE_VERSION"
+  print -- "Generated: $generated_at"
+  print
+} >> "$output" || {
+  cleanup_partial_output
+  die "failed to write output header"
+  return $?
+}
+
+for file in "${readable_files[@]}"; do
+  file_abs="${file:A}"
+
+  {
+    print '================================================================================'
+    print -- "FILE: $file_abs"
+    print '================================================================================'
+    print
+
+    cat -- "$file"
+
+    print
+  } >> "$output"
+
+  if (( $? != 0 )); then
+    print -u2 -- "concatenate: failed while reading: $file_abs"
+    cleanup_partial_output
+    return 1
+  fi
+done
+
+output_created=0
+
+if (( ! silent )); then
+  cat -- "$output" || {
+    die "failed to print output file: ${output:A}"
+    return $?
+  }
+fi
+
+return 0

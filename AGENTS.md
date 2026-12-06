@@ -14,6 +14,14 @@ Use skills whenever one fits the task, from **both** places:
 - `.agents/skills/advtimer/SKILL.md` is this project's own skill (a skill is a folder with a
   `SKILL.md`; a root `SKILLS.md` is only a template and is ignored).
 
+## DOs
+
+- Bump script versions based on the changes
+
+## DON'Ts
+
+- Never perform destructive actions unless confirmed by the user
+
 ## Security rules
 
 - Never interpolate user data (timer names, webhook URLs, shared presets) into `innerHTML` or inline

@@ -1,0 +1,2367 @@
+#!/usr/bin/env zsh
+# create-code-workspace — scaffold a project folder + VS Code workspace and the
+# repository baseline from "Software Engineering Practice", chapter 3.
+#
+#   new / empty folder  -> creates the whole scaffold
+#   non-empty folder    -> AUDIT: finds the baseline files that are missing, asks
+#                          which to add and commits them in one dedicated commit.
+#
+# Never overwrites existing files. Official generators (create-vite, create-next-app,
+# cargo init, uv) are used instead of re-implementing them.
+#
+# Changelog
+#   4.5.0  --version prints "<name> <version>" like every other script in ~/bin.
+#   4.4.0  restore-skills.mjs also works under Codex (no CLAUDE_* env vars): it runs there too and
+#          finds the repo root via git. Claude Code behaviour is unchanged (cloud only). No shell
+#          on macOS/Linux (avoids Node's DEP0190 warning).
+#   4.3.0  Audit mode appends the missing baseline entries (incl. .claude/worktrees/) to an existing
+#          .gitignore, committed with the rest.
+#   4.2.1  Audit hints ask 'git check-ignore' whether paths are ignored (dir/* or dir/ both count).
+#   4.2.0  Audit mode integrates the restore-skills hook into EXISTING agent configs instead of
+#          only hinting: .claude/settings*.json (JSON merge, other hooks/keys kept) and
+#          .codex/config.toml (appended). If .codex/hooks.json also exists it is consolidated
+#          into the TOML first, then removed (kept as .bak when not clean in git). Idempotent;
+#          asks first (or -y); --check lists it; git-ignored files stay out of the commit.
+#   4.1.0  Skills managed with 'npx skills': .gitignore ignores .claude/skills/ and
+#          .agents/skills/ (skills-lock.json stays tracked); no more .agents/skills/.gitkeep.
+#          Adds the SessionStart hook that runs 'npx skills install' in cloud sessions:
+#          .claude/hooks/restore-skills.mjs, .claude/settings.json, .claude/settings.local.json
+#          and .codex/hooks.json. Audit mode hints when existing settings lack the hook.
+#   4.0.0  Audit mode, project types, baseline files (see usage).
+set -u
+setopt extendedglob nullglob
+
+SCRIPT_NAME=${0:t}
+VERSION="4.5.0"
+NODE_MAJOR=26
+PY_VERSION=3.13
+INSPECTOR_VERSION=2.8.0   # @modelcontextprotocol/inspector, pinned on purpose
+CONFIG_DIR=${CCW_CONFIG_DIR:-$HOME/.config/create-code-workspace}
+BUNDLE_ID_PREFIX=${CCW_BUNDLE_ID_PREFIX:-com.example}
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [options] [directory]
+
+Empty/new directory: create the project scaffold (git, workspace, docs, CI, hooks...).
+Non-empty directory: AUDIT mode. Detect the project type, list the baseline files that
+are missing, ask whether to add them and create ONE commit containing only those files.
+Existing files are never modified; equivalent files count as present (e.g. an existing
+.eslintrc.json satisfies eslint.config.js, README.rst satisfies README.md).
+
+Types (-t, default: detected in audit mode, else empty):
+  empty   language-neutral baseline only
+  node    TypeScript/Node project (tsconfig, ESLint flat, Prettier, Vitest, mise)
+  mcp     TypeScript MCP server: stdio + Streamable HTTP, Vitest, Inspector, ops contract
+  rust    Rust binary (cargo init), clippy/rustfmt, rust-analyzer workspace
+  python  uv project: pyproject.toml, Ruff, Pyright, pytest, src/ layout
+  vite    'npm create vite@latest' (react-ts) + baseline
+  next    'npx create-next-app@latest' + baseline
+  apple   macOS app via XcodeGen + Config/Version.xcconfig + scripts/version
+
+Options:
+  -t, --type TYPE     project type
+      --host HOST     github (default) | azure: CI, PR template, CODEOWNERS/dependabot
+      --docker        Dockerfile + compose.yaml for the app (node, mcp, rust, python, vite)
+      --postgres      add a Postgres 17 service (+ docs/data-contracts)
+      --license mit   add a LICENSE file (default: none, follow your company policy)
+      --shopify       add the Shopify dev MCP server to the editor config
+      --posthog       add the PostHog MCP server to the editor config
+      --github        (new project) create a PRIVATE GitHub repo with gh and push
+      --github-public same, but public
+      --no-git        (new project) skip git init / commit
+      --no-install    (new project) don't run npm/cargo/uv installs
+      --no-hooks      don't create lefthook.yml / don't run 'lefthook install'
+  -y, --yes           audit: add every missing file and commit without asking
+      --check         audit: only report missing files (exit 1 if any are missing)
+  -o, --open          open the workspace in a new VS Code window
+  -h, --help          show this help
+  -v, --version       show version
+
+Optional customisation in $CONFIG_DIR:
+  overlay/ , overlay-<type>/   files copied into every project (never overwrite);
+                               e.g. your skills-lock.json
+  post.zsh                     run last (new projects): post.zsh <project-dir> <type>
+Env: CCW_OWNER (owner name for docs), CCW_BUNDLE_ID_PREFIX
+EOF
+}
+
+# ---------------------------------------------------------------- args ------
+TYPE=""; HOST=github; DOCKER=0; POSTGRES=0; SHOPIFY=0; POSTHOG=0; GITHUB=""; DO_GIT=1
+DO_INSTALL=1; HOOKS=1; OPEN=0; YES=0; CHECK=0; LICENSE_KIND=""
+TARGET_DIR="."
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "$SCRIPT_NAME $VERSION"; exit 0 ;;
+    -t|--type) [[ $# -ge 2 ]] || { echo "Error: $1 needs a value" >&2; exit 1; }; TYPE="$2"; shift 2 ;;
+    --type=*) TYPE="${1#*=}"; shift ;;
+    --host) [[ $# -ge 2 ]] || { echo "Error: $1 needs a value" >&2; exit 1; }; HOST="$2"; shift 2 ;;
+    --host=*) HOST="${1#*=}"; shift ;;
+    --license) [[ $# -ge 2 ]] || { echo "Error: $1 needs a value" >&2; exit 1; }; LICENSE_KIND="$2"; shift 2 ;;
+    --license=*) LICENSE_KIND="${1#*=}"; shift ;;
+    --docker) DOCKER=1; shift ;;
+    --postgres) POSTGRES=1; shift ;;
+    --shopify) SHOPIFY=1; shift ;;
+    --posthog) POSTHOG=1; shift ;;
+    --github) GITHUB=private; shift ;;
+    --github-public) GITHUB=public; shift ;;
+    --no-git) DO_GIT=0; shift ;;
+    --no-install) DO_INSTALL=0; shift ;;
+    --no-hooks) HOOKS=0; shift ;;
+    -y|--yes) YES=1; shift ;;
+    --check) CHECK=1; shift ;;
+    -o|--open) OPEN=1; shift ;;
+    --) shift; break ;;
+    -*) echo "Error: unknown option '$1'" >&2; usage; exit 1 ;;
+    *) TARGET_DIR="$1"; shift ;;
+  esac
+done
+(( $# > 0 )) && TARGET_DIR="$1"
+
+[[ -z $TYPE || $TYPE == (empty|node|mcp|rust|python|vite|next|apple) ]] || { echo "Error: unknown type '$TYPE'" >&2; exit 1; }
+[[ $HOST == (github|azure) ]] || { echo "Error: --host must be github or azure" >&2; exit 1; }
+[[ -z $LICENSE_KIND || $LICENSE_KIND == mit ]] || { echo "Error: --license supports only 'mit'" >&2; exit 1; }
+
+# ------------------------------------------------------------- helpers ------
+info() { print -r -- "$*"; }
+warn() { print -r -u2 -- "Warning: $*"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+mkdir -p "$TARGET_DIR" || { echo "Error: could not create '$TARGET_DIR'" >&2; exit 1; }
+TARGET_DIR=$(cd "$TARGET_DIR" && pwd -P)
+NAME=${TARGET_DIR:t}
+PKG_NAME=${${(L)NAME}//[^a-z0-9._-]/-}
+CRATE=${${(L)NAME}//[^a-z0-9_]/_}; [[ $CRATE == [0-9]* ]] && CRATE="app_$CRATE"
+PYPKG=${${(L)NAME}//[^a-z0-9]/_}; [[ $PYPKG == [0-9]* ]] && PYPKG="p_$PYPKG"; [[ -z $PYPKG ]] && PYPKG=app
+WORDS=${(C)${NAME//[^A-Za-z0-9]/ }}
+APP_NAME=${WORDS// /}; [[ -z $APP_NAME ]] && APP_NAME=App
+cd "$TARGET_DIR" || exit 1
+
+OWNER=${CCW_OWNER:-$(git config user.name 2>/dev/null)}
+[[ -z $OWNER ]] && OWNER="TODO: owner name"
+YEAR=$(date +%Y); TODAY=$(date +%Y-%m-%d)
+
+# ---- mode: new project vs audit of an existing one
+AUDIT=0
+if [[ -n $(ls -A | grep -vxE '\.git|\.DS_Store') ]]; then AUDIT=1; fi
+
+has_dep() { [[ -f package.json ]] && grep -q "\"$1\"" package.json; }
+
+detect_type() {
+  if [[ -f package.json ]]; then
+    if has_dep @modelcontextprotocol/sdk; then echo mcp
+    elif has_dep next; then echo next
+    elif has_dep vite; then echo vite
+    else echo node; fi
+  elif [[ -f Cargo.toml ]]; then echo rust
+  elif [[ -f pyproject.toml || -f requirements.txt ]]; then echo python
+  elif [[ -f project.yml || -n $(echo *.xcodeproj(N)) ]]; then echo apple
+  else echo empty; fi
+}
+
+if [[ -z $TYPE ]]; then
+  if (( AUDIT )); then TYPE=$(detect_type); else TYPE=empty; fi
+fi
+
+if (( DOCKER )) && [[ $TYPE == (empty|next|apple) ]]; then
+  warn "no Dockerfile template for type '$TYPE': --docker ignored"; DOCKER=0
+fi
+
+IS_NODE=0; [[ $TYPE == (node|mcp|vite|next) ]] && IS_NODE=1
+
+if (( AUDIT )); then
+  STAGE=$(mktemp -d "${TMPDIR:-/tmp}/ccw.XXXXXX")
+  PRESENT_LOG="$STAGE.present"; : > "$PRESENT_LOG"
+  trap 'rm -rf "$STAGE" "$PRESENT_LOG"' EXIT
+fi
+
+# put FILE [alias-globs...] < template
+#  - writes only if FILE (or an equivalent matching an alias glob) is missing
+#  - in audit mode the file is written to a staging dir instead of the project
+#  - placeholders __X__ are substituted; files starting with #! become executable
+put() {
+  local f=$1 c g dest; shift
+  local -a hit
+  if [[ -e $f || -L $f ]]; then
+    (( AUDIT )) && print -r -- "$f" >> "$PRESENT_LOG" || print -u2 "  skip (exists)  $f"
+    cat >/dev/null; return 0
+  fi
+  for g in "$@"; do
+    hit=( ${~g}(N) )
+    if (( $#hit )); then
+      (( AUDIT )) && print -r -- "$f (as ${hit[1]})" >> "$PRESENT_LOG" || print -u2 "  skip (have ${hit[1]})  $f"
+      cat >/dev/null; return 0
+    fi
+  done
+  if (( AUDIT )); then dest="$STAGE/$f"; [[ -e $dest ]] && { cat >/dev/null; return 0; }; else dest=$f; fi
+  mkdir -p "${dest:h}"
+  c=$(cat)
+  c=${c//__STACK__/$STACK_LINE}; c=${c//__COMMANDS__/$COMMANDS_BLOCK}
+  c=${c//__SETUP__/$SETUP_BLOCK}; c=${c//__PREREQ__/$PREREQ_LINE}
+  c=${c//__NAME__/$NAME}; c=${c//__PKG__/$PKG_NAME}; c=${c//__APP__/$APP_NAME}
+  c=${c//__CRATE__/$CRATE}; c=${c//__PYPKG__/$PYPKG}; c=${c//__NODE__/$NODE_MAJOR}
+  c=${c//__PYVER__/$PY_VERSION}; c=${c//__BUNDLE__/$BUNDLE_ID_PREFIX}
+  c=${c//__INSPECTOR__/$INSPECTOR_VERSION}; c=${c//__OWNER__/$OWNER}
+  c=${c//__YEAR__/$YEAR}; c=${c//__DATE__/$TODAY}
+  print -r -- "$c" > "$dest"
+  [[ $c == '#!'* ]] && chmod +x "$dest"
+  (( AUDIT )) || print "  +              $f"
+}
+
+ensure_ignore() { # direct mode only: append missing lines to .gitignore
+  (( AUDIT )) && return 0
+  local l; touch .gitignore
+  for l in "$@"; do grep -qxF -- "$l" .gitignore || print -r -- "$l" >> .gitignore; done
+}
+
+# ------------------------------------------------------------ generators ----
+if (( AUDIT )); then
+  info "Audit: $NAME (type: $TYPE) in $TARGET_DIR"
+else
+  info "Project: $NAME ($TYPE) in $TARGET_DIR"
+fi
+
+if (( ! AUDIT )); then
+  if [[ $TYPE == (vite|next) ]]; then
+    if ! have npm; then warn "npm not found: skipping the '$TYPE' generator"
+    elif [[ $TYPE == vite ]]; then npm create vite@latest . -- --template react-ts || warn "create-vite failed"
+    else npx create-next-app@latest . --ts --eslint --app --src-dir --import-alias "@/*" --use-npm || warn "create-next-app failed"
+    fi
+  fi
+  if [[ $TYPE == rust && ! -f Cargo.toml ]] && have cargo; then
+    cargo init --vcs none --name "$CRATE" . || warn "cargo init failed"
+  fi
+  if [[ $TYPE == python && ! -f pyproject.toml ]] && ! have uv; then
+    warn "uv not found: writing pyproject.toml by hand (install uv, then 'uv sync')"
+  fi
+fi
+
+# ----------------------------------------------- per-type descriptive text ---
+STACK_LINE="- Language-neutral repository; see README.md."
+COMMANDS_BLOCK='- Verify everything: `scripts/verify`'
+PREREQ_LINE="- Git and the toolchain described in AGENTS.md."
+SETUP_BLOCK='1. Clone the repository.
+2. Copy `.env.example` to `.env` and fill in local values (never commit `.env`).'
+case $TYPE in
+  node|vite|next|mcp)
+    STACK_LINE="- Node.js __NODE__, TypeScript, ESLint (flat config), Prettier, Vitest."
+    [[ $TYPE == vite ]] && STACK_LINE="- Node.js __NODE__, React, Vite, TypeScript, ESLint, Prettier, Vitest."
+    [[ $TYPE == next ]] && STACK_LINE="- Node.js __NODE__, Next.js (App Router), React, TypeScript, ESLint, Prettier, Vitest."
+    [[ $TYPE == mcp ]] && STACK_LINE="- Node.js __NODE__, TypeScript, official MCP SDK (@modelcontextprotocol/sdk), zod, Vitest."
+    COMMANDS_BLOCK='- Verify everything (typecheck, lint, format check, tests): `scripts/verify`
+- `npm run dev` / `npm run build` / `npm test` / `npm run lint` / `npm run format`'
+    PREREQ_LINE='- Node.js __NODE__ (`mise install`, or nvm/fnm via `.nvmrc`) and npm.'
+    SETUP_BLOCK='1. `mise install` (or `nvm use` / `fnm use`).
+2. `npm ci`
+3. Copy `.env.example` to `.env` and fill in local values (never commit `.env`).
+4. `scripts/verify`' ;;
+  rust)
+    STACK_LINE="- Rust (stable), cargo, clippy, rustfmt."
+    COMMANDS_BLOCK='- Verify everything (fmt, clippy `-D warnings`, tests): `scripts/verify`
+- `cargo run` / `cargo build` / `cargo test`'
+    PREREQ_LINE='- Rust via rustup; `rust-toolchain.toml` selects the channel and components.'
+    SETUP_BLOCK='1. `rustup show` (installs the pinned toolchain).
+2. Copy `.env.example` to `.env` if the app needs configuration.
+3. `scripts/verify`' ;;
+  python)
+    STACK_LINE="- Python __PYVER__, uv, Ruff (lint + format), Pyright (strict), pytest."
+    COMMANDS_BLOCK='- Verify everything (ruff, pyright, pytest): `scripts/verify`
+- `uv sync` / `uv run pytest` / `uv run ruff check .` / `uv run pyright`'
+    PREREQ_LINE='- uv (https://docs.astral.sh/uv/); the interpreter comes from `.python-version`.'
+    SETUP_BLOCK='1. `mise install` (optional) and `uv sync`.
+2. Copy `.env.example` to `.env` and fill in local values (never commit `.env`).
+3. `scripts/verify`' ;;
+  apple)
+    STACK_LINE="- Swift / SwiftUI, project generated with XcodeGen (project.yml)."
+    COMMANDS_BLOCK='- Verify (build): `scripts/verify`
+- Generate project (only when files are added/removed): `xcodegen generate`
+- Version: `scripts/version`, `scripts/version set X.Y.Z`, `scripts/version bump`'
+    PREREQ_LINE='- Xcode and XcodeGen (`brew install xcodegen`).'
+    SETUP_BLOCK='1. `xcodegen generate`
+2. Open the generated project in Xcode, or run `scripts/verify`.' ;;
+esac
+(( POSTGRES )) && SETUP_BLOCK="$SETUP_BLOCK
+- Start Postgres: \`docker compose up -d db\`"
+
+# ------------------------------------------------------------- workspace ----
+(( AUDIT )) || info "Scaffold:"
+WS_ALIAS='*.code-workspace'
+if [[ $TYPE == apple ]]; then
+put "$NAME.code-workspace" $WS_ALIAS <<'EOF'
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "files.exclude": { "**/.git": true, "**/.DS_Store": true },
+    "search.exclude": {
+      "**/build": true,
+      "**/DerivedData": true,
+      "**/*.xcodeproj": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "files.watcherExclude": {
+      "**/build/**": true,
+      "**/DerivedData/**": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+    },
+    "explorer.excludeGitIgnore": false,
+    "[git-commit]": { "editor.rulers": [72, 120] },
+    "specstory.cloudSync.enabled": "never",
+  },
+  "extensions": {
+    "recommendations": [
+      "anthropic.claude-code",
+      "openai.chatgpt",
+      "github.copilot-chat",
+      "specstory.specstory-vscode",
+      "editorconfig.editorconfig",
+    ],
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [{ "label": "verify", "type": "shell", "command": "bash scripts/verify", "group": "test" }],
+  },
+}
+EOF
+elif [[ $TYPE == rust ]]; then
+put "$NAME.code-workspace" $WS_ALIAS <<'EOF'
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "files.exclude": { "**/.git": true, "**/.DS_Store": true, "**/.tmp": true },
+    "search.exclude": {
+      "**/target": true,
+      "**/Cargo.lock": true,
+      "**/.env": true,
+      "**/.env.local": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "files.watcherExclude": {
+      "**/target/**": true,
+      "**/.env": true,
+      "**/.env.local": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "explorer.excludeGitIgnore": false,
+    "[git-commit]": { "editor.rulers": [72, 120] },
+    "[rust]": { "editor.defaultFormatter": "rust-lang.rust-analyzer" },
+    "editor.formatOnSave": true,
+    "rust-analyzer.check.command": "clippy",
+    "specstory.cloudSync.enabled": "never",
+  },
+  "extensions": {
+    "recommendations": [
+      "rust-lang.rust-analyzer",
+      "tamasfe.even-better-toml",
+      "vadimcn.vscode-lldb",
+      "editorconfig.editorconfig",
+      "ms-azuretools.vscode-docker",
+      "anthropic.claude-code",
+      "openai.chatgpt",
+      "github.copilot-chat",
+      "specstory.specstory-vscode",
+    ],
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      { "label": "verify", "type": "shell", "command": "bash scripts/verify", "group": "test" },
+      { "label": "run", "type": "cargo", "command": "run", "problemMatcher": ["$rustc"] },
+      { "label": "build", "type": "cargo", "command": "build", "problemMatcher": ["$rustc"], "group": "build" },
+      { "label": "test", "type": "cargo", "command": "test", "problemMatcher": ["$rustc"] },
+    ],
+  },
+}
+EOF
+elif [[ $TYPE == python ]]; then
+put "$NAME.code-workspace" $WS_ALIAS <<'EOF'
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "files.exclude": {
+      "**/.git": true,
+      "**/.DS_Store": true,
+      "**/__pycache__": true,
+      "**/.pytest_cache": true,
+      "**/.ruff_cache": true,
+      "**/.tmp": true,
+    },
+    "search.exclude": {
+      "**/.venv": true,
+      "**/uv.lock": true,
+      "**/htmlcov": true,
+      "**/.env": true,
+      "**/.env.local": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "files.watcherExclude": {
+      "**/.venv/**": true,
+      "**/__pycache__/**": true,
+      "**/.pytest_cache/**": true,
+      "**/.ruff_cache/**": true,
+      "**/.env": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "explorer.excludeGitIgnore": false,
+    "[git-commit]": { "editor.rulers": [72, 120] },
+    "[python]": {
+      "editor.defaultFormatter": "charliermarsh.ruff",
+      "editor.codeActionsOnSave": {
+        "source.fixAll.ruff": "explicit",
+        "source.organizeImports.ruff": "explicit",
+      },
+    },
+    "editor.formatOnSave": true,
+    "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+    "python.testing.pytestEnabled": true,
+    "python.testing.pytestArgs": ["tests"],
+    "specstory.cloudSync.enabled": "never",
+  },
+  "extensions": {
+    "recommendations": [
+      "ms-python.python",
+      "charliermarsh.ruff",
+      "ms-pyright.pyright",
+      "editorconfig.editorconfig",
+      "ms-azuretools.vscode-docker",
+      "anthropic.claude-code",
+      "openai.chatgpt",
+      "github.copilot-chat",
+      "specstory.specstory-vscode",
+    ],
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      { "label": "verify", "type": "shell", "command": "bash scripts/verify", "group": "test" },
+      { "label": "test", "type": "shell", "command": "uv run pytest", "group": "test" },
+    ],
+  },
+}
+EOF
+else
+put "$NAME.code-workspace" $WS_ALIAS <<'EOF'
+{
+  "folders": [{ "path": "." }],
+  "settings": {
+    "files.exclude": {
+      "**/.git": true,
+      "**/.svn": true,
+      "**/.hg": true,
+      "**/CVS": true,
+      "**/.DS_Store": true,
+      "**/node_modules": false,
+      "**/build": true,
+      "**/.tmp": true,
+    },
+    "search.exclude": {
+      "**/node_modules": true,
+      "**/build": true,
+      "**/dist": true,
+      "**/coverage": true,
+      "**/logs": true,
+      "**/*.log": true,
+      "**/playwright-report": true,
+      "**/test-results": true,
+      "**/blob-report": true,
+      "**/playwright/.cache": true,
+      "**/package-lock.json": true,
+      "**/npm-debug.log*": true,
+      "**/.env": true,
+      "**/.env.local": true,
+      "**/.env.*.local": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "files.watcherExclude": {
+      "**/node_modules/**": true,
+      "**/build/**": true,
+      "**/dist/**": true,
+      "**/coverage/**": true,
+      "**/logs/**": true,
+      "**/playwright-report/**": true,
+      "**/test-results/**": true,
+      "**/blob-report/**": true,
+      "**/playwright/.cache/**": true,
+      "**/.env": true,
+      "**/.env.local": true,
+      "**/.env.*.local": true,
+      "**/.specstory": true,
+      "**/.claude": true,
+      "**/.tmp": true,
+    },
+    "explorer.excludeGitIgnore": false,
+    "[git-commit]": { "editor.rulers": [72, 120] },
+    "editor.defaultFormatter": "esbenp.prettier-vscode",
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": { "source.fixAll.eslint": "explicit" },
+    "eslint.validate": ["javascript", "javascriptreact", "typescript", "typescriptreact"],
+    "eslint.useFlatConfig": true,
+    "eslint.workingDirectories": [{ "mode": "auto" }],
+    "js/ts.tsdk.path": "node_modules/typescript/lib",
+    "js/ts.tsdk.promptToUseWorkspaceVersion": true,
+    "specstory.cloudSync.enabled": "never",
+  },
+  "extensions": {
+    "recommendations": [
+      "dbaeumer.vscode-eslint",
+      "esbenp.prettier-vscode",
+      "editorconfig.editorconfig",
+      "ms-azuretools.vscode-docker",
+      "anthropic.claude-code",
+      "openai.chatgpt",
+      "github.copilot-chat",
+      "specstory.specstory-vscode",
+    ],
+  },
+  "tasks": {
+    "version": "2.0.0",
+    "tasks": [
+      { "label": "verify", "type": "shell", "command": "bash scripts/verify", "group": "test" },
+      { "label": "dev", "type": "npm", "script": "dev", "isBackground": true, "problemMatcher": [] },
+      { "label": "build", "type": "npm", "script": "build", "group": "build" },
+      { "label": "lint", "type": "npm", "script": "lint" },
+    ],
+  },
+}
+EOF
+fi
+
+# ---------------------------------------------------------- common files ----
+{
+  cat <<'EOF'
+# dependencies / build
+node_modules/
+build/
+dist/
+target/
+coverage/
+*.log
+.tmp/
+# env
+.env
+.env.local
+.env.*.local
+# OS / editors
+.DS_Store
+# Xcode
+DerivedData/
+xcuserdata/
+# AI tooling (history is kept in ~/.claude and ~/.codex, not in the repo)
+.specstory/
+.claude/settings.local.json
+.claude/worktrees/
+# Agent skills: managed with 'npx skills'; skills-lock.json is the manifest and stays tracked
+.claude/skills/
+.agents/skills/
+EOF
+  if [[ $TYPE == python ]]; then
+    cat <<'EOF'
+# Python
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+EOF
+  fi
+} | put .gitignore
+ensure_ignore ".specstory/" ".claude/settings.local.json" ".claude/worktrees/" ".env" ".DS_Store" ".claude/skills/" ".agents/skills/"
+[[ $TYPE == rust ]] && ensure_ignore "target/"
+
+put .gitattributes <<'EOF'
+* text=auto eol=lf
+EOF
+
+put .editorconfig <<'EOF'
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+indent_style = space
+indent_size = 2
+
+[*.{swift,rs,py}]
+indent_size = 4
+
+[Makefile]
+indent_style = tab
+EOF
+
+put .gitmessage.txt <<'EOF'
+# <type>(<optional-scope>)!: <description>
+#
+# Allowed types:
+# build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test
+#
+# Examples:
+# feat(registration): add thank-you QR code
+# fix(i18n): fallback to English labels
+# refactor(form)!: simplify submission payload mapping
+#
+# Optional body:
+# Explain why the change was made and any relevant context.
+#
+# Optional footer:
+# BREAKING CHANGE: describe the breaking change
+EOF
+
+# .env.example: names and safe placeholders only
+{
+  print -r -- "# Copy to .env (git-ignored). Names and safe placeholders only: never real credentials,"
+  print -r -- "# tokens or production endpoints."
+  [[ $TYPE == mcp ]] && { print; print -r -- "# MCP HTTP server"; print -r -- "HOST=127.0.0.1"; print -r -- "PORT=3000"; print -r -- "# Hostnames (no port) accepted in the Host header when HOST=0.0.0.0"; print -r -- "ALLOWED_HOSTS="; }
+  if (( POSTGRES )); then
+    print; print -r -- "# Postgres (local development only)"
+    print -r -- "POSTGRES_USER=app"; print -r -- "POSTGRES_PASSWORD=change-me"; print -r -- "POSTGRES_DB=app"
+    print -r -- "DATABASE_URL=postgresql://app:change-me@localhost:5432/app"
+  fi
+} | put .env.example '.env.sample' '.env.template' '.env.dist'
+
+# ---------------------------------------------------- agent instructions ----
+{
+  print -r -- "# __NAME__: instructions for AI coding agents"
+  print
+  print -r -- "## Scope"
+  print -r -- "- This file is the canonical contract for coding agents (Claude Code, Codex, Copilot, Aider)."
+  print -r -- "  Tool adapters (\`CLAUDE.md\`, \`.github/copilot-instructions.md\`) only point here."
+  print -r -- "- Purpose and non-goals: \`intent.md\`. Architecture: \`docs/architecture.md\`. Decisions: \`docs/adr/\`."
+  print
+  print -r -- "## Stack"
+  print -r -- "__STACK__"
+  (( POSTGRES )) && print -r -- '- Postgres via `docker compose up -d db` (see `.env.example`).'
+  (( DOCKER )) && print -r -- '- Containerised: `docker compose up --build` runs the app.'
+  print
+  print -r -- "## Commands"
+  print -r -- "__COMMANDS__"
+  print
+  print -r -- "## Verification"
+  print -r -- '- Run `scripts/verify` before handing work back; it must pass. CI runs the same command and is the authoritative gate.'
+  print -r -- "- Add or update tests for behaviour you change. Live or state-changing tests must be opt-in."
+  print
+  print -r -- "## Constraints"
+  print -r -- '- Commit messages follow Conventional Commits (see `.gitmessage.txt`). Keep changes small and focused.'
+  print -r -- "- Do not reformat unrelated code. Do not edit generated files, lockfiles by hand, or the single version source."
+  print -r -- '- Never commit secrets or `.env` files. `.env.example` holds names and safe placeholders only.'
+  print
+  print -r -- "## Approval boundaries"
+  print -r -- "Ask the user before: adding or upgrading a dependency, changing CI/CD or infrastructure, changing a data"
+  print -r -- "schema or public contract, deleting files, touching secrets or credentials, pushing or opening a PR."
+  print
+  print -r -- "## Hand-off"
+  print -r -- "Summarise what changed and why, which checks you ran with their result, and any open risk or follow-up."
+  if [[ $TYPE == mcp ]]; then
+    print
+    print -r -- "## MCP server rules"
+    print -r -- '- The stdio server uses stdout for the protocol: never `console.log` there, use `console.error`.'
+    print -r -- "- Every tool validates input with zod and sets annotations (readOnlyHint, destructiveHint, ...)."
+    print -r -- "- Tool and resource descriptions are read by models: keep them precise and free of instructions to the caller."
+    print -r -- "- The HTTP server binds 127.0.0.1 with DNS-rebinding protection and has NO authentication: add auth before exposing it beyond localhost."
+    print -r -- "- Treat tool arguments and any fetched content as untrusted input."
+    print -r -- '- Operational contract (owner, data classification, allowed operations): `docs/mcp-server.md`.'
+  fi
+  if [[ $TYPE == apple ]]; then
+    print
+    print -r -- "## After every iteration, bump the version and the build number"
+    print
+    print -r -- "An iteration is one round of changes handed back to the user. Before handing it back:"
+    print
+    print -r -- '1. Bump the version: `scripts/version set X.Y.Z`. Patch for fixes, minor for new features. Leave major bumps to the user.'
+    print -r -- '2. Bump the build number: `scripts/version bump`.'
+    print -r -- '3. Rebuild so the numbers reach the app (`scripts/verify`).'
+    print -r -- '4. Say the new version and build in your summary, e.g. "0.2.1 (4)".'
+    print
+    print -r -- '`Config/Version.xcconfig` is the single source of truth. Never edit it by hand; use `scripts/version`.'
+  fi
+} | put AGENTS.md
+
+put CLAUDE.md <<'EOF'
+@AGENTS.md
+EOF
+
+put .github/copilot-instructions.md <<'EOF'
+Follow the instructions in AGENTS.md at the repository root.
+EOF
+
+put .aider.conf.yml <<'EOF'
+read: AGENTS.md
+EOF
+
+# Restore agent skills (npx skills, locked in skills-lock.json) in cloud sessions, where the
+# git-ignored skill folders do not exist. Same script for Claude Code and Codex.
+put .claude/hooks/restore-skills.mjs <<'EOF'
+// Silent on success: hook stdout becomes model context (tokens). Failures go to stderr only.
+import { readFileSync, existsSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+
+// Claude Code sets CLAUDE_PROJECT_DIR (and CLAUDE_CODE_REMOTE=true in the cloud); Codex sets neither.
+// shortcut: Claude Code runs this in the cloud only (drop the first line to restore locally too); Codex always
+// runs it, the probe below makes it a no-op once the skills exist.
+if (process.env.CLAUDE_PROJECT_DIR && process.env.CLAUDE_CODE_REMOTE !== 'true') process.exit(0);
+const root = process.env.CLAUDE_PROJECT_DIR
+  || spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).stdout?.trim()
+  || process.cwd();
+try {
+  const first = Object.keys(JSON.parse(readFileSync(join(root, 'skills-lock.json'), 'utf8')).skills)[0];
+  // shortcut: probes only the first locked skill; do a full lock check if partial installs happen
+  if (first && !existsSync(join(root, '.agents', 'skills', first))) {
+    const r = spawnSync('npx', ['skills', 'install'], { cwd: root, stdio: 'ignore', shell: process.platform === 'win32' }); // shell: npx is npx.cmd on Windows
+    if (r.status !== 0) throw new Error('npx skills install failed');
+  }
+} catch (e) {
+  if (e.code === 'ENOENT') process.exit(0); // no lock file: nothing to restore
+  console.error('restore-skills:', e.message);
+  process.exit(1);
+}
+EOF
+
+for f in .claude/settings.json .claude/settings.local.json; do
+  put $f <<'EOF'
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          { "type": "command", "command": "node \"${CLAUDE_PROJECT_DIR}/.claude/hooks/restore-skills.mjs\"" }
+        ]
+      }
+    ]
+  }
+}
+EOF
+done
+
+put .codex/hooks.json '.codex/config.toml' <<'EOF'
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          { "type": "command", "command": "node \"$(git rev-parse --show-toplevel)/.claude/hooks/restore-skills.mjs\"" }
+        ]
+      }
+    ]
+  }
+}
+EOF
+
+put README.md '(#i)README*' <<'EOF'
+# __NAME__
+
+> TODO: one paragraph — what this is and who it is for. Business intent lives in [intent.md](intent.md).
+
+| | |
+| --- | --- |
+| Owner | __OWNER__ |
+| Support | TODO: team channel / contact |
+
+## Architecture
+
+TODO: short summary. Details: [docs/architecture.md](docs/architecture.md); decisions: [docs/adr/](docs/adr/).
+
+## Prerequisites
+
+__PREREQ__
+
+## Local setup
+
+__SETUP__
+
+## Commands
+
+__COMMANDS__
+
+## Environment model
+
+| Environment | Purpose | Notes |
+| --- | --- | --- |
+| local | development | configured through `.env` (see `.env.example`) |
+| TODO | TODO | TODO |
+
+## Deployment and recovery
+
+- Deployment, promotion path and rollback: [docs/deployment.md](docs/deployment.md)
+- Operational procedures: [docs/runbooks/](docs/runbooks/)
+
+## Contributing and security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Agents: [AGENTS.md](AGENTS.md).
+EOF
+
+put intent.md '(#i)intent.md' <<'EOF'
+# Intent: __NAME__
+
+Durable statement of intent. It is not a requirements backlog.
+
+## Business problem
+TODO: the problem and who has it.
+
+## Intended outcomes
+- TODO
+
+## Non-goals
+- TODO
+
+## Success measures
+| Measure | Target | Source |
+| --- | --- | --- |
+| TODO | TODO | TODO |
+
+## Accountable owners
+- __OWNER__ — TODO: role
+EOF
+
+put CONTRIBUTING.md '(#i)CONTRIBUTING*' '.github/CONTRIBUTING.md' 'docs/CONTRIBUTING.md' <<'EOF'
+# Contributing
+
+Applies to humans and coding agents alike.
+
+## Workflow
+1. Branch from `main` (or use a git worktree per task; never share one working copy between two agents).
+2. Make a focused change; keep unrelated refactors out.
+3. Run `scripts/verify` locally. CI runs the same command and is the authoritative gate.
+4. Open a pull request: shared and production code enters only through a PR with required checks.
+
+## Commit convention
+Conventional Commits, see `.gitmessage.txt`: `type(scope)!: description`.
+Enable the template once: `git config commit.template .gitmessage.txt`.
+
+## Pull request requirements
+- Description of the change and its reason; link to the related decision or ticket.
+- `scripts/verify` green; tests added or updated for changed behaviour.
+- Docs, ADR or changelog updated when behaviour, contracts or architecture change.
+- Dependency changes reviewed explicitly (new packages, version bumps, lockfile diff).
+
+## Review roles
+- Reviewer: TODO (who reviews, and who may approve changes to sensitive paths — see CODEOWNERS where supported).
+- Single-maintainer repository: document how self-review is done (checklist in the PR template, cooling-off before merge).
+
+## Escalation
+TODO: whom to contact for blocked reviews, security concerns or production incidents.
+EOF
+
+put CHANGELOG.md '(#i)CHANGELOG*' '(#i)HISTORY*' <<'EOF'
+# Changelog
+
+User-visible and operationally material changes. Generate entries from the agreed release process
+rather than editing several version sources by hand. Format: [Keep a Changelog](https://keepachangelog.com), [SemVer](https://semver.org).
+
+## [Unreleased]
+EOF
+
+put SECURITY.md '(#i)SECURITY*' '.github/SECURITY.md' 'docs/SECURITY.md' <<'EOF'
+# Security Policy
+
+## Supported versions
+| Version | Supported |
+| --- | --- |
+| latest release | yes |
+| older | no |
+
+## Reporting a vulnerability
+TODO: reporting route (private advisory or security mailbox). Do not open public issues for vulnerabilities.
+We aim to acknowledge reports within TODO business days.
+
+## Secure development expectations
+- No credentials, tokens or confidential incident data in the repository, issues or this file.
+- Dependencies reviewed on change and monitored for vulnerabilities; secret scanning in CI.
+- Threat model kept current: [docs/security/threat-model.md](docs/security/threat-model.md).
+
+## Disclosure
+Fixes are released first; details are disclosed after a fix is available, coordinated with the reporter.
+EOF
+
+if [[ -n $LICENSE_KIND ]]; then
+put LICENSE '(#i)LICENSE*' '(#i)COPYING*' <<'EOF'
+MIT License
+
+Copyright (c) __YEAR__ __OWNER__
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+EOF
+fi
+
+# ---------------------------------------------------------------- docs ------
+put docs/architecture.md '(#i)ARCHITECTURE.md' '(#i)docs/architecture*' <<'EOF'
+# Architecture
+
+One canonical location for the current architecture. Link to authoritative diagrams rather than copying them.
+
+## System context
+TODO: what the system does, its users and neighbouring systems.
+
+## Components and boundaries
+TODO: components, responsibilities, ownership.
+
+## Data flows and integration contracts
+TODO: main flows; contracts live in `docs/api/` and `docs/data-contracts/`.
+
+## Trust boundaries
+TODO: see [threat model](security/threat-model.md).
+EOF
+
+put docs/adr/0000-template.md <<'EOF'
+# NNNN. Title
+
+- Status: proposed | accepted | superseded by NNNN
+- Date: YYYY-MM-DD
+
+## Context
+What forces are at play?
+
+## Decision
+What was decided?
+
+## Alternatives considered
+- Option A — why not
+- Option B — why not
+
+## Consequences
+What becomes easier or harder? ADRs are immutable: a changed decision gets a new ADR that supersedes this one.
+EOF
+
+put docs/adr/0001-record-architecture-decisions.md <<'EOF'
+# 0001. Record architecture decisions
+
+- Status: accepted
+- Date: __DATE__
+
+## Context
+Material decisions are otherwise lost in chat and memory.
+
+## Decision
+One immutable ADR per material decision in `docs/adr/`, numbered sequentially, using `0000-template.md`.
+
+## Alternatives considered
+- Wiki pages — drift from the code and lose history.
+
+## Consequences
+Decisions are reviewable in pull requests; a changed decision needs a new ADR that supersedes the old one.
+EOF
+
+put docs/runbooks/README.md <<'EOF'
+# Runbooks
+
+Operational procedures: deployment, validation, alert response, recovery, common failure modes.
+Each runbook states owner, prerequisites, steps, verification and rollback.
+EOF
+
+put docs/specifications/README.md <<'EOF'
+# Specifications
+
+Versioned technical specifications and acceptance criteria that belong to the implementation.
+Link to business-owned sources instead of copying volatile master data.
+EOF
+
+put docs/testing.md <<'EOF'
+# Testing
+
+## Strategy
+TODO: what is covered by which kind of test.
+
+## Suites
+| Suite | Location | Speed | Run with |
+| --- | --- | --- | --- |
+| unit | `tests/unit/` | fast | `scripts/verify` |
+| integration | TODO | TODO | TODO |
+| e2e | TODO | slow, opt-in | TODO |
+
+## Fixtures and environments
+Fixtures are kept apart from production data. Tests that touch live or state-changing systems are opt-in and isolated.
+
+## Definition of a passing release
+`scripts/verify` green in CI, plus: TODO.
+EOF
+
+put docs/deployment.md <<'EOF'
+# Deployment
+
+## Environments and promotion path
+| Environment | Purpose | Promotion from | Approval |
+| --- | --- | --- | --- |
+| TODO | TODO | TODO | TODO |
+
+## Release
+TODO: release command(s); the version comes from its single source (see AGENTS.md).
+
+## Smoke tests
+TODO
+
+## Rollback
+Conditions: TODO. Steps: TODO.
+EOF
+
+put docs/security/threat-model.md <<'EOF'
+# Threat model
+
+Update when architecture or exposure changes.
+
+| Asset | Actor | Entry point | Trust boundary | Abuse case | Mitigation | Residual risk |
+| --- | --- | --- | --- | --- | --- | --- |
+| TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+EOF
+
+if (( POSTGRES )); then
+put docs/data-contracts/README.md <<'EOF'
+# Data contracts
+
+Schemas, ownership, quality expectations, compatibility rules and consumer notification for important
+datasets and events. One file per dataset: owner, schema, retention, breaking-change policy.
+EOF
+fi
+
+if [[ $TYPE == mcp ]]; then
+put docs/mcp-server.md <<'EOF'
+# MCP server: operational contract
+
+| Item | Value |
+| --- | --- |
+| Purpose | TODO |
+| Owner | __OWNER__ |
+| Data classification | TODO |
+| Environments | local (stdio, HTTP on 127.0.0.1) / TODO |
+| Authentication | none locally; TODO before any exposure |
+| Allowed operations | see tool table below |
+| Rate limits | TODO |
+| Failure behaviour | tool errors are returned with `isError`; HTTP returns JSON-RPC errors |
+| Support route | TODO |
+
+## Tools
+| Tool | Class (read-only / state-changing) | Confirmation required | Notes |
+| --- | --- | --- | --- |
+| echo | read-only | no | example |
+
+State-changing tools need action-specific confirmation and backend authorisation, not prompt wording alone.
+
+## Validation before enabling
+List configured servers, test connection health (`npm run inspect`), inspect tool schemas, verify denial paths.
+Server output is untrusted data.
+EOF
+fi
+
+# --------------------------------------------------- verify / hooks / pins ----
+put scripts/verify 'scripts/verify*' <<'EOF'
+#!/usr/bin/env bash
+# One fast verification command for developers, coding agents, git hooks and CI.
+# Runs only the checks this repository defines; stops at the first failure.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+ran=0
+run() { printf '\n▶ %s\n' "$*"; "$@"; ran=1; }
+
+if [ -f package.json ]; then
+  for s in typecheck lint format:check test; do
+    if node -e "process.exit(require('./package.json').scripts?.['$s'] ? 0 : 1)" 2>/dev/null; then
+      run npm run --silent "$s"
+    fi
+  done
+fi
+
+if [ -f Cargo.toml ]; then
+  run cargo fmt --check
+  run cargo clippy --all-targets -- -D warnings
+  run cargo test
+fi
+
+if [ -f pyproject.toml ] && command -v uv >/dev/null 2>&1; then
+  grep -q '^\[tool\.ruff' pyproject.toml && { run uv run --locked ruff check .; run uv run --locked ruff format --check .; }
+  grep -q '^\[tool\.pyright' pyproject.toml && run uv run --locked pyright
+  grep -q 'pytest' pyproject.toml && run uv run --locked pytest -q
+fi
+
+if [ -f project.yml ]; then
+  app="$(sed -n 's/^name: *//p' project.yml | head -n1)"
+  run xcodebuild -project "$app.xcodeproj" -scheme "$app" -destination 'platform=macOS,arch=arm64' build
+fi
+
+if [ "$ran" = 0 ]; then
+  echo "verify: no checks are defined for this repository yet" >&2
+fi
+EOF
+
+if (( HOOKS )) && [[ $TYPE != (apple|empty) ]]; then
+  local -a pc
+  case $TYPE in
+    node|mcp|vite|next)
+      if (( ! AUDIT )) || has_dep prettier; then
+        pc+=('    format:' '      glob: "*.{js,mjs,cjs,ts,tsx,json,md,yml,yaml,css}"' '      run: npx --no-install prettier --check {staged_files}')
+      fi
+      if (( ! AUDIT )) || has_dep eslint; then
+        pc+=('    lint:' '      glob: "*.{js,mjs,cjs,ts,tsx}"' '      run: npx --no-install eslint {staged_files}')
+      fi ;;
+    rust)
+      pc+=('    fmt:' '      glob: "*.rs"' '      run: cargo fmt --check') ;;
+    python)
+      if (( ! AUDIT )) || grep -q '^\[tool\.ruff' pyproject.toml 2>/dev/null; then
+        pc+=('    ruff:' '      glob: "*.py"' '      run: uv run --locked ruff check {staged_files}' '    format:' '      glob: "*.py"' '      run: uv run --locked ruff format --check {staged_files}')
+      fi ;;
+  esac
+  {
+    print -r -- "# Local hooks give fast feedback; CI is the authoritative gate (hooks can be skipped)."
+    print -r -- "# Install: lefthook install"
+    if (( ${#pc} )); then
+      print -r -- "pre-commit:"
+      print -r -- "  parallel: true"
+      print -r -- "  commands:"
+      print -r -- "${(F)pc}"
+    fi
+    print -r -- "pre-push:"
+    print -r -- "  commands:"
+    print -r -- "    verify:"
+    print -r -- "      run: bash scripts/verify"
+    print -r -- "# Optional: secret scanning and commit-message linting"
+    print -r -- "#  gitleaks: { run: gitleaks git --staged }   # pre-commit"
+    print -r -- "#  commitlint: { run: npx --no-install commitlint --edit {1} }   # commit-msg"
+  } | put lefthook.yml 'lefthook*.y*ml' '.lefthook*' '.husky' '.pre-commit-config.yaml'
+fi
+
+if [[ $TYPE == rust ]]; then
+put rust-toolchain.toml 'rust-toolchain' <<'EOF'
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+EOF
+fi
+
+# toolchain pins: in audit mode ANY existing pin file satisfies all of them
+PIN_ALIASES=(); (( AUDIT )) && PIN_ALIASES=(.nvmrc .node-version .python-version mise.toml .mise.toml .tool-versions)
+if [[ $TYPE == (node|mcp|vite|next) ]]; then
+put .nvmrc "${PIN_ALIASES[@]}" <<'EOF'
+__NODE__
+EOF
+put mise.toml "${PIN_ALIASES[@]}" <<'EOF'
+[tools]
+node = "__NODE__"
+EOF
+(( AUDIT )) || put .npmrc <<'EOF'
+engine-strict=true
+save-exact=true
+EOF
+fi
+if [[ $TYPE == python ]]; then
+put .python-version "${PIN_ALIASES[@]}" <<'EOF'
+__PYVER__
+EOF
+{
+  print -r -- "[tools]"
+  print -r -- "python = \"$PY_VERSION\""
+  have uv && print -r -- "uv = \"$(uv --version | awk '{print $2}')\""
+} | put mise.toml "${PIN_ALIASES[@]}"
+fi
+
+if [[ $TYPE == (node|mcp|vite|next) ]]; then
+put .prettierrc.json '.prettierrc*' 'prettier.config.*' 'biome.json*' <<'EOF'
+{
+  "singleQuote": true,
+  "printWidth": 100
+}
+EOF
+put .prettierignore <<'EOF'
+node_modules
+dist
+build
+coverage
+package-lock.json
+skills-lock.json
+*.code-workspace
+.mcp.json
+.vscode/mcp.json
+AGENTS.md
+.specstory
+.claude
+EOF
+fi
+
+# tool configs that import packages are added to existing projects only when the tool is a dependency
+if [[ $TYPE == (node|mcp) ]] && { (( ! AUDIT )) || has_dep eslint; }; then
+put eslint.config.mjs 'eslint.config.*' '.eslintrc*' 'biome.json*' <<'EOF'
+import js from '@eslint/js';
+import tseslint from 'typescript-eslint';
+import prettier from 'eslint-config-prettier';
+
+export default tseslint.config(
+  { ignores: ['dist', 'build', 'coverage', 'node_modules'] },
+  js.configs.recommended,
+  ...tseslint.configs.recommended,
+  prettier,
+);
+EOF
+fi
+if [[ $TYPE == (node|mcp) ]] && { (( ! AUDIT )) || has_dep vitest; }; then
+put vitest.config.ts 'vitest.config.*' 'vitest.workspace.*' 'jest.config.*' <<'EOF'
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    include: ['tests/**/*.test.ts'],
+    coverage: { provider: 'v8', include: ['src/**'] },
+  },
+});
+EOF
+fi
+if [[ $TYPE == (vite|next) ]] && { (( ! AUDIT )) || has_dep vitest; }; then
+put vitest.config.ts 'vitest.config.*' 'vitest.workspace.*' 'jest.config.*' <<'EOF'
+import { defineConfig } from 'vitest/config';
+
+export default defineConfig({
+  test: {
+    environment: 'jsdom',
+    include: ['tests/**/*.test.{ts,tsx}'],
+  },
+});
+EOF
+fi
+
+# --------------------------------------------------------------- CI / host ---
+ci_steps_github() {
+  case $TYPE in
+    node|mcp|vite|next)
+      print -r -- "      - uses: actions/setup-node@v4"
+      print -r -- "        with:"
+      print -r -- "          node-version-file: .nvmrc"
+      print -r -- "          cache: npm"
+      print -r -- "      - run: npm ci"
+      print -r -- "      - run: bash scripts/verify"
+      print -r -- "      - run: npm audit --omit=dev --audit-level=high" ;;
+    rust)
+      print -r -- "      - uses: dtolnay/rust-toolchain@stable"
+      print -r -- "        with:"
+      print -r -- "          components: rustfmt, clippy"
+      print -r -- "      - uses: Swatinem/rust-cache@v2"
+      print -r -- "      - run: bash scripts/verify" ;;
+    python)
+      print -r -- "      - uses: astral-sh/setup-uv@v5"
+      print -r -- "      - run: uv sync --locked"
+      print -r -- "      - run: bash scripts/verify" ;;
+    *)
+      print -r -- "      - run: bash scripts/verify" ;;
+  esac
+}
+ci_steps_azure() {
+  case $TYPE in
+    node|mcp|vite|next)
+      print -r -- "  - task: NodeTool@0"
+      print -r -- "    inputs:"
+      print -r -- "      versionSource: fromFile"
+      print -r -- "      versionFilePath: .nvmrc"
+      print -r -- "  - script: npm ci"
+      print -r -- "  - script: bash scripts/verify"
+      print -r -- "  - script: npm audit --omit=dev --audit-level=high" ;;
+    rust)
+      print -r -- "  - script: rustup component add rustfmt clippy"
+      print -r -- "  - script: bash scripts/verify" ;;
+    python)
+      print -r -- "  - script: pip install uv && uv sync --locked"
+      print -r -- "  - script: bash scripts/verify" ;;
+    *)
+      print -r -- "  - script: bash scripts/verify" ;;
+  esac
+}
+
+if [[ $TYPE != apple ]]; then
+  if [[ $HOST == github ]]; then
+    {
+      print -r -- "# CI is the authoritative gate. Pin actions to commit SHAs if your policy requires it."
+      print -r -- "name: CI"
+      print -r -- "on:"
+      print -r -- "  push:"
+      print -r -- "    branches: [main]"
+      print -r -- "  pull_request:"
+      print -r -- "permissions:"
+      print -r -- "  contents: read"
+      print -r -- "jobs:"
+      print -r -- "  verify:"
+      print -r -- "    runs-on: ubuntu-latest"
+      print -r -- "    steps:"
+      print -r -- "      - uses: actions/checkout@v4"
+      ci_steps_github
+    } | put .github/workflows/ci.yml '.github/workflows/*.y*ml' 'azure-pipelines*.yml' '.gitlab-ci.yml'
+  else
+    {
+      print -r -- "# CI is the authoritative gate."
+      print -r -- "trigger:"
+      print -r -- "  branches:"
+      print -r -- "    include: [main]"
+      print -r -- "pr:"
+      print -r -- "  branches:"
+      print -r -- "    include: [main]"
+      print -r -- "pool:"
+      print -r -- "  vmImage: ubuntu-latest"
+      print -r -- "steps:"
+      ci_steps_azure
+    } | put azure-pipelines.yml 'azure-pipelines*.yml' '.github/workflows/*.y*ml'
+  fi
+fi
+
+PR_BODY='## What and why
+
+## Verification
+- [ ] `scripts/verify` is green
+- [ ] Tests added or updated for changed behaviour
+
+## Risk and rollback
+
+## Docs
+- [ ] README / docs / ADR / CHANGELOG updated where needed
+- [ ] Dependency or lockfile changes reviewed'
+if [[ $HOST == github ]]; then
+  print -r -- "$PR_BODY" | put .github/pull_request_template.md '.github/PULL_REQUEST_TEMPLATE*' 'pull_request_template.md' 'docs/pull_request_template.md'
+  put .github/CODEOWNERS 'CODEOWNERS' 'docs/CODEOWNERS' <<'EOF'
+# Maps sensitive paths to accountable reviewers. Pair with branch protection: this file alone enforces nothing.
+# TODO: replace the placeholders with real handles/teams and uncomment.
+# *                @your-handle
+# /.github/        @your-handle
+# /docs/security/  @your-handle
+EOF
+  [[ $TYPE == apple ]] || {
+    print -r -- "# Update cadence and ownership: weekly, reviewed like any other change (see CONTRIBUTING.md)."
+    print -r -- "version: 2"
+    print -r -- "updates:"
+    eco() { print -r -- "  - package-ecosystem: $1"; print -r -- "    directory: \"/\""; print -r -- "    schedule:"; print -r -- "      interval: weekly"; }
+    case $TYPE in node|mcp|vite|next) eco npm ;; rust) eco cargo ;; python) eco uv ;; esac
+    eco github-actions
+    (( DOCKER )) && eco docker
+  } | put .github/dependabot.yml '.github/dependabot.y*ml' 'renovate.json*' '.github/renovate*' '.renovaterc*'
+else
+  print -r -- "$PR_BODY" | put .azuredevops/pull_request_template.md '.azuredevops/pull_request_template*' '.azuredevops/pull_request_template/*'
+fi
+
+# ------------------------------------------------------------------ MCP -----
+emit_mcp() { # $1 = root key ("mcpServers" for Claude Code, "servers" for VS Code)
+  local -a s
+  if [[ $TYPE == mcp ]]; then # the project's own server, so editors can use it while you build it
+    if [[ $1 == servers ]]; then
+      s+=("    \"$PKG_NAME\": { \"type\": \"stdio\", \"command\": \"npx\", \"args\": [\"tsx\", \"\${workspaceFolder}/src/stdio.ts\"], \"cwd\": \"\${workspaceFolder}\" }")
+    else
+      s+=("    \"$PKG_NAME\": { \"type\": \"stdio\", \"command\": \"npx\", \"args\": [\"tsx\", \"src/stdio.ts\"] }")
+    fi
+  fi
+  s+=('    "chrome-devtools": { "type": "stdio", "command": "npx", "args": ["-y", "chrome-devtools-mcp@0.21.0", "--isolated=true", "--no-usage-statistics"] }')
+  s+=('    "github": { "type": "http", "url": "https://api.githubcopilot.com/mcp/" }')
+  (( SHOPIFY )) && s+=("    \"shopify-dev-mcp\": { \"type\": \"stdio\", \"command\": \"npx\", \"args\": [\"-y\", \"@shopify/dev-mcp@${SHOPIFY_MCP_VERSION:-latest}\"] }")
+  (( POSTHOG )) && s+=('    "posthog": { "type": "http", "url": "https://mcp.posthog.com/mcp" }')
+  print -r -- "{"
+  print -r -- "  \"$1\": {"
+  print -r -- "${(pj:,\n:)s}"
+  print -r -- "  }"
+  print -r -- "}"
+}
+emit_mcp mcpServers | put .mcp.json
+emit_mcp servers | put .vscode/mcp.json
+
+# --------------------------------------------------------------- Docker -----
+if (( DOCKER )); then
+  case $TYPE in
+    node)
+put Dockerfile 'Dockerfile*' <<'EOF'
+# syntax=docker/dockerfile:1
+ARG NODE_VERSION=__NODE__
+FROM node:${NODE_VERSION}-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+FROM node:${NODE_VERSION}-alpine
+ENV NODE_ENV=production
+WORKDIR /app
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --chown=node:node package.json ./
+USER node
+CMD ["node", "dist/index.js"]
+EOF
+    ;;
+    mcp)
+put Dockerfile 'Dockerfile*' <<'EOF'
+# syntax=docker/dockerfile:1
+# Runs the Streamable HTTP server. The stdio server is meant to be launched by the client.
+ARG NODE_VERSION=__NODE__
+FROM node:${NODE_VERSION}-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build && npm prune --omit=dev
+
+FROM node:${NODE_VERSION}-alpine
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000
+WORKDIR /app
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
+COPY --from=build --chown=node:node /app/dist ./dist
+COPY --chown=node:node package.json ./
+USER node
+EXPOSE 3000
+CMD ["node", "dist/http.js"]
+EOF
+    ;;
+    rust)
+put Dockerfile 'Dockerfile*' <<'EOF'
+# syntax=docker/dockerfile:1
+FROM rust:1-slim AS build
+WORKDIR /app
+# cache dependencies: build once with a dummy main, then with the real sources
+COPY Cargo.toml Cargo.lock* ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release && rm -rf src
+COPY src ./src
+RUN touch src/main.rs && cargo build --release
+
+FROM debian:bookworm-slim
+RUN useradd --system --create-home app
+COPY --from=build /app/target/release/__CRATE__ /usr/local/bin/__CRATE__
+USER app
+CMD ["__CRATE__"]
+EOF
+    ;;
+    python)
+put Dockerfile 'Dockerfile*' <<'EOF'
+# syntax=docker/dockerfile:1
+FROM python:__PYVER__-slim AS build
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+WORKDIR /app
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project
+COPY src ./src
+RUN uv sync --locked --no-dev
+
+FROM python:__PYVER__-slim
+RUN useradd --system --create-home app
+WORKDIR /app
+COPY --from=build --chown=app:app /app/.venv /app/.venv
+ENV PATH="/app/.venv/bin:$PATH"
+USER app
+CMD ["__PKG__"]
+EOF
+    ;;
+    vite)
+put Dockerfile 'Dockerfile*' <<'EOF'
+# syntax=docker/dockerfile:1
+ARG NODE_VERSION=__NODE__
+FROM node:${NODE_VERSION}-alpine AS build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+FROM nginx:alpine
+COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
+COPY --from=build /app/dist /usr/share/nginx/html
+EXPOSE 80
+EOF
+put docker/nginx.conf <<'EOF'
+server {
+  listen 80;
+  root /usr/share/nginx/html;
+  location / {
+    try_files $uri $uri/ /index.html;
+  }
+}
+EOF
+    ;;
+  esac
+fi
+
+if (( DOCKER || POSTGRES )); then
+  {
+    print -r -- "services:"
+    if (( DOCKER )); then
+      print -r -- "  app:"
+      print -r -- "    build: ."
+      print -r -- "    restart: unless-stopped"
+      print -r -- "    env_file:"
+      print -r -- "      - path: .env"
+      print -r -- "        required: false"
+      local -a envs ports
+      case $TYPE in
+        mcp)
+          envs+=("      HOST: 0.0.0.0" "      PORT: \"3000\"" "      ALLOWED_HOSTS: localhost,127.0.0.1")
+          ports+=("      - \"127.0.0.1:3000:3000\"") ;;
+        vite)
+          ports+=("      - \"127.0.0.1:8080:80\"") ;;
+      esac
+      (( POSTGRES )) && envs+=('      DATABASE_URL: postgresql://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:-app}@db:5432/${POSTGRES_DB:-app}')
+      if (( ${#envs} )); then print -r -- "    environment:"; print -r -- "${(F)envs}"; fi
+      if (( ${#ports} )); then print -r -- "    ports:"; print -r -- "${(F)ports}"; fi
+      if (( POSTGRES )); then
+        print -r -- "    depends_on:"
+        print -r -- "      db:"
+        print -r -- "        condition: service_healthy"
+      fi
+    fi
+    if (( POSTGRES )); then
+      print -r -- "  db:"
+      print -r -- "    image: postgres:17-alpine"
+      print -r -- "    restart: unless-stopped"
+      print -r -- "    environment:"
+      print -r -- '      POSTGRES_USER: ${POSTGRES_USER:-app}'
+      print -r -- '      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-app}'
+      print -r -- '      POSTGRES_DB: ${POSTGRES_DB:-app}'
+      print -r -- "    ports:"
+      print -r -- "      - \"127.0.0.1:5432:5432\""
+      print -r -- "    volumes:"
+      print -r -- "      - pgdata:/var/lib/postgresql/data"
+      print -r -- "    healthcheck:"
+      print -r -- '      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-app} -d $${POSTGRES_DB:-app}"]'
+      print -r -- "      interval: 5s"
+      print -r -- "      timeout: 3s"
+      print -r -- "      retries: 10"
+      print
+      print -r -- "volumes:"
+      print -r -- "  pgdata:"
+    fi
+  } | put compose.yaml 'docker-compose.y*ml' 'compose.y*ml'
+
+  put .dockerignore <<'EOF'
+.git
+node_modules
+dist
+build
+target
+.venv
+coverage
+.env
+.env.*
+!.env.example
+.specstory
+.claude
+Dockerfile
+compose.yaml
+EOF
+fi
+
+# ============================================================================
+# Project source files: only for NEW projects (an existing project already has its own)
+# ============================================================================
+if (( ! AUDIT )); then
+
+if [[ $TYPE == (node|mcp) ]]; then
+put tsconfig.json <<'EOF'
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["src", "tests", "vitest.config.ts"]
+}
+EOF
+put tsconfig.build.json <<'EOF'
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noEmit": false, "outDir": "dist", "rootDir": "src" },
+  "include": ["src"]
+}
+EOF
+fi
+
+if [[ $TYPE == node ]]; then
+put package.json <<'EOF'
+{
+  "name": "__PKG__",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=__NODE__" },
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run"
+  }
+}
+EOF
+put src/greet.ts <<'EOF'
+export function greet(name: string): string {
+  return `hello from ${name}`;
+}
+EOF
+put src/index.ts <<'EOF'
+import { greet } from './greet.js';
+
+console.log(greet('__NAME__'));
+EOF
+put tests/unit/greet.test.ts <<'EOF'
+import { describe, expect, it } from 'vitest';
+import { greet } from '../../src/greet.js';
+
+describe('greet', () => {
+  it('greets by name', () => {
+    expect(greet('world')).toBe('hello from world');
+  });
+});
+EOF
+fi
+
+if [[ $TYPE == mcp ]]; then
+put package.json <<'EOF'
+{
+  "name": "__PKG__",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=__NODE__" },
+  "bin": { "__PKG__": "dist/stdio.js" },
+  "files": ["dist"],
+  "scripts": {
+    "dev": "tsx watch src/stdio.ts",
+    "dev:http": "tsx watch src/http.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/stdio.js",
+    "start:http": "node dist/http.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "inspect": "npx @modelcontextprotocol/inspector@__INSPECTOR__ tsx src/stdio.ts"
+  }
+}
+EOF
+put src/server.ts <<'EOF'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { z } from 'zod';
+
+export const SERVER_NAME = '__PKG__';
+export const SERVER_VERSION = '0.1.0';
+
+/** One server instance per connection/request: keep state out of module scope. */
+export function createServer(): McpServer {
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
+
+  server.registerTool(
+    'echo',
+    {
+      title: 'Echo',
+      description: 'Return the text it is given. Replace with a real tool.',
+      inputSchema: { text: z.string().max(10_000).describe('Text to echo back') },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ text }) => ({ content: [{ type: 'text', text }] }),
+  );
+
+  server.registerResource(
+    'about',
+    'about://server',
+    { title: 'About', description: 'Example static resource', mimeType: 'text/plain' },
+    async (uri) => ({
+      contents: [{ uri: uri.href, text: `${SERVER_NAME} ${SERVER_VERSION}` }],
+    }),
+  );
+
+  return server;
+}
+EOF
+put src/stdio.ts <<'EOF'
+#!/usr/bin/env node
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { createServer } from './server.js';
+
+// stdout is the protocol channel: never console.log here, use console.error.
+const server = createServer();
+await server.connect(new StdioServerTransport());
+console.error('MCP server ready on stdio');
+EOF
+put src/http.ts <<'EOF'
+import type { Request, Response } from 'express';
+import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { createServer } from './server.js';
+
+// Stateless Streamable HTTP. NO authentication here: add it before exposing beyond localhost.
+const host = process.env.HOST ?? '127.0.0.1';
+const port = Number(process.env.PORT ?? 3000);
+// Needed when binding 0.0.0.0 (e.g. in Docker): hostnames allowed in the Host header, without port.
+const allowedHosts = process.env.ALLOWED_HOSTS?.split(',').map((h) => h.trim()).filter(Boolean);
+
+const app = createMcpExpressApp({ host, ...(allowedHosts?.length ? { allowedHosts } : {}) });
+
+app.post('/mcp', async (req: Request, res: Response) => {
+  const server = createServer();
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  res.on('close', () => {
+    void transport.close();
+    void server.close();
+  });
+  try {
+    await server.connect(transport);
+    await transport.handleRequest(req, res, req.body);
+  } catch (err) {
+    console.error(err);
+    if (!res.headersSent) {
+      res.status(500).json({
+        jsonrpc: '2.0',
+        error: { code: -32603, message: 'Internal server error' },
+        id: null,
+      });
+    }
+  }
+});
+
+const notAllowed = (_req: Request, res: Response) => {
+  res
+    .status(405)
+    .set('Allow', 'POST')
+    .json({ jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null });
+};
+app.get('/mcp', notAllowed);
+app.delete('/mcp', notAllowed);
+
+app.listen(port, host, () => {
+  console.error(`MCP server listening on http://${host}:${port}/mcp`);
+});
+EOF
+put tests/unit/server.test.ts <<'EOF'
+import { describe, expect, it } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { createServer } from '../../src/server.js';
+
+async function connect() {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = createServer();
+  const client = new Client({ name: 'test', version: '0.0.0' });
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  return { client, server };
+}
+
+describe('server', () => {
+  it('lists the echo tool', async () => {
+    const { client } = await connect();
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain('echo');
+  });
+
+  it('echoes text', async () => {
+    const { client } = await connect();
+    const res = await client.callTool({ name: 'echo', arguments: { text: 'ciao' } });
+    expect(res.content).toEqual([{ type: 'text', text: 'ciao' }]);
+  });
+
+  it('rejects invalid input', async () => {
+    const { client } = await connect();
+    const res = await client.callTool({ name: 'echo', arguments: { text: 42 } }).catch((e) => e);
+    expect(res instanceof Error || (res as { isError?: boolean }).isError).toBeTruthy();
+  });
+});
+EOF
+fi
+
+if [[ $TYPE == (vite|next) ]]; then
+put tests/unit/smoke.test.ts <<'EOF'
+import { expect, it } from 'vitest';
+
+it('runs the test suite', () => {
+  expect(1 + 1).toBe(2);
+});
+EOF
+fi
+
+if [[ $TYPE == rust ]]; then
+if [[ ! -f Cargo.toml ]]; then
+  warn "cargo not found: writing Cargo.toml by hand (install rustup, then 'rustup show')"
+put Cargo.toml <<'EOF'
+[package]
+name = "__CRATE__"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+EOF
+put src/main.rs <<'EOF'
+fn main() {
+    println!("Hello, world!");
+}
+EOF
+fi
+if [[ -f Cargo.toml ]] && ! grep -q '^\[lints' Cargo.toml; then
+  cat >> Cargo.toml <<'EOF'
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+EOF
+  print "  ~              Cargo.toml (lints)"
+fi
+fi
+
+if [[ $TYPE == python ]]; then
+put pyproject.toml <<'EOF'
+[project]
+name = "__PKG__"
+version = "0.1.0"
+description = "__NAME__"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+__PKG__ = "__PYPKG__.main:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-cov", "ruff", "pyright"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/__PYPKG__"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
+pythonVersion = "3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+EOF
+put "src/$PYPKG/__init__.py" <<'EOF'
+from importlib.metadata import PackageNotFoundError, version
+
+try:
+    __version__ = version("__PKG__")  # single source: [project].version in pyproject.toml
+except PackageNotFoundError:  # running from a source tree without installation
+    __version__ = "0.0.0"
+EOF
+put "src/$PYPKG/py.typed" <<'EOF'
+EOF
+put "src/$PYPKG/main.py" <<'EOF'
+def greet(name: str) -> str:
+    return f"hello from {name}"
+
+
+def main() -> None:
+    print(greet("__NAME__"))
+EOF
+put tests/conftest.py <<'EOF'
+"""Shared pytest fixtures: keep them narrowly scoped, no production credentials."""
+EOF
+put tests/unit/test_main.py <<'EOF'
+from __PYPKG__.main import greet
+
+
+def test_greet() -> None:
+    assert greet("world") == "hello from world"
+EOF
+fi
+
+if [[ $TYPE == apple ]]; then
+put Config/Version.xcconfig <<'EOF'
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+EOF
+put scripts/version <<'EOF'
+#!/usr/bin/env bash
+# scripts/version            print version and build
+# scripts/version set X.Y.Z  set the marketing version
+# scripts/version bump       increment the build number
+set -euo pipefail
+FILE="$(cd "$(dirname "$0")/.." && pwd)/Config/Version.xcconfig"
+get() { sed -n "s/^$1 *= *//p" "$FILE"; }
+case "${1:-}" in
+  "") ;;
+  set)
+    [[ "${2:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: scripts/version set X.Y.Z" >&2; exit 1; }
+    perl -i -pe "s/^(MARKETING_VERSION *= *).*/\${1}$2/" "$FILE" ;;
+  bump)
+    n=$(( $(get CURRENT_PROJECT_VERSION) + 1 ))
+    perl -i -pe "s/^(CURRENT_PROJECT_VERSION *= *).*/\${1}$n/" "$FILE" ;;
+  *) echo "usage: scripts/version [set X.Y.Z | bump]" >&2; exit 1 ;;
+esac
+echo "$(get MARKETING_VERSION) ($(get CURRENT_PROJECT_VERSION))"
+EOF
+put project.yml <<'EOF'
+name: __APP__
+options:
+  bundleIdPrefix: __BUNDLE__
+  deploymentTarget:
+    macOS: "14.0"
+configFiles:
+  Debug: Config/Version.xcconfig
+  Release: Config/Version.xcconfig
+targets:
+  __APP__:
+    type: application
+    platform: macOS
+    sources:
+      - Sources
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+EOF
+put "Sources/${APP_NAME}App.swift" <<'EOF'
+import SwiftUI
+
+@main
+struct __APP__App: App {
+    var body: some Scene {
+        WindowGroup {
+            Text("__NAME__")
+                .padding()
+        }
+    }
+}
+EOF
+if have xcodegen; then xcodegen generate || warn "xcodegen failed"; else warn "xcodegen not installed (brew install xcodegen), run 'xcodegen generate' later"; fi
+fi
+
+fi # end new-project-only block
+
+# ----------------------------------------------------- new project: install ---
+if (( ! AUDIT )); then
+  if (( DO_INSTALL )) && (( IS_NODE )) && have npm && [[ -f package.json ]]; then
+    case $TYPE in
+      node)
+        npm i -D typescript tsx vitest eslint @eslint/js typescript-eslint eslint-config-prettier prettier || warn "npm install failed"
+        npm i -D "@types/node@${NODE_MAJOR}" || npm i -D @types/node || warn "could not install @types/node" ;;
+      mcp)
+        npm i @modelcontextprotocol/sdk zod || warn "npm install (runtime deps) failed"
+        npm i -D typescript tsx vitest eslint @eslint/js typescript-eslint eslint-config-prettier prettier @types/express || warn "npm install (dev deps) failed"
+        npm i -D "@types/node@${NODE_MAJOR}" || npm i -D @types/node || warn "could not install @types/node" ;;
+      *)
+        npm i -D prettier vitest jsdom || warn "npm install (dev deps) failed"
+        npm pkg set scripts.format="prettier --write ." "scripts.format:check"="prettier --check ." scripts.test="vitest run" >/dev/null
+        [[ $TYPE == vite ]] && npm pkg set scripts.typecheck="tsc -b" >/dev/null
+        [[ $TYPE == next ]] && npm pkg set scripts.typecheck="tsc --noEmit" >/dev/null ;;
+    esac
+    npm pkg set packageManager="npm@$(npm -v)" >/dev/null 2>&1 || true
+    [[ $TYPE == (node|mcp) ]] && { npm run format >/dev/null 2>&1 || true; }
+  fi
+  if (( DO_INSTALL )) && [[ $TYPE == rust ]] && have cargo; then cargo build -q || warn "cargo build failed"; fi
+  if (( DO_INSTALL )) && [[ $TYPE == python ]] && have uv; then uv sync -q || warn "uv sync failed"; fi
+fi
+
+# --------------------------------------------------------------- overlays ---
+# files from the overlay dirs are copied when missing (never overwrite)
+for ov in "$CONFIG_DIR/overlay" "$CONFIG_DIR/overlay-$TYPE"; do
+  [[ -d $ov ]] || continue
+  (( AUDIT )) || info "Overlay: $ov"
+  (cd "$ov" && find . -type f ! -name .DS_Store | sed 's|^\./||') | while IFS= read -r r; do
+    [[ -e $r || -L $r ]] && continue
+    if (( AUDIT )); then dest="$STAGE/$r"; [[ -e $dest ]] && continue; else dest=$r; fi
+    mkdir -p "${dest:h}"; cp -p "$ov/$r" "$dest"
+  done
+done
+
+# hook_fix check|apply: integrate the restore-skills SessionStart hook into the agent config
+# files that already exist (never creates files; missing ones come from the baseline).
+#   Claude: .claude/settings.json, .claude/settings.local.json  (JSON merge, other keys kept)
+#   Codex : .codex/config.toml is the primary. If .codex/hooks.json exists too, its hooks are
+#           consolidated into the TOML (duplicates skipped) and hooks.json is removed (kept as
+#           .bak when it is not safely recoverable from git). Only hooks.json -> JSON merge.
+# Prints one line per file: "M path" (modified), "D path" (removed), "B path" (renamed to .bak).
+hook_fix() {
+  python3 -I - "$1" <<'PY'
+import json, os, re, subprocess, sys, tomllib
+
+APPLY = sys.argv[1] == 'apply'
+MATCHER = 'startup|resume'
+CMD_CLAUDE = 'node "${CLAUDE_PROJECT_DIR}/.claude/hooks/restore-skills.mjs"'
+CMD_CODEX = 'node "$(git rev-parse --show-toplevel)/.claude/hooks/restore-skills.mjs"'
+out = []
+
+def warn(msg):
+    print('Warning: ' + msg, file=sys.stderr)
+
+def read(p):
+    with open(p, encoding='utf-8') as f:
+        return f.read()
+
+def write(p, s):
+    with open(p, 'w', encoding='utf-8') as f:
+        f.write(s)
+
+def commands(hooks):
+    """All hook commands in a {event: [group, ...]} mapping."""
+    res = set()
+    for groups in hooks.values():
+        for g in groups if isinstance(groups, list) else []:
+            for h in g.get('hooks', []) if isinstance(g, dict) else []:
+                if isinstance(h, dict) and 'command' in h:
+                    res.add(h['command'])
+    return res
+
+def has_restore(hooks):
+    return any('restore-skills' in c for c in commands(hooks))
+
+def merge_json(p, cmd):
+    text = read(p)
+    try:
+        data = json.loads(text)
+        assert isinstance(data, dict)
+        hooks = data.setdefault('hooks', {})
+        assert isinstance(hooks, dict)
+        ss = hooks.setdefault('SessionStart', [])
+        assert isinstance(ss, list)
+    except Exception:
+        warn(f'{p}: not plain JSON of the expected shape (comments?); add the hook by hand')
+        return
+    if has_restore(hooks):
+        return
+    entry = {'type': 'command', 'command': cmd}
+    for g in ss:
+        if isinstance(g, dict) and g.get('matcher') == MATCHER and isinstance(g.get('hooks'), list):
+            g['hooks'].append(entry)
+            break
+    else:
+        ss.append({'matcher': MATCHER, 'hooks': [entry]})
+    if APPLY:
+        m = re.search(r'\n( +|\t)"', text)
+        write(p, json.dumps(data, indent=m.group(1) if m else 2, ensure_ascii=False) + '\n')
+    out.append(('M', p))
+
+BARE = re.compile(r'^[A-Za-z0-9_-]+$')
+
+def key(k):
+    return k if BARE.match(k) else json.dumps(k, ensure_ascii=False)
+
+def val(v):
+    if isinstance(v, bool):
+        return 'true' if v else 'false'
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, str):
+        if "'" not in v and not re.search(r'[\x00-\x1f\x7f]', v):
+            return "'" + v + "'"
+        return json.dumps(v, ensure_ascii=False)
+    raise ValueError('non-scalar value')
+
+def toml_blocks(events):
+    blocks = []
+    for ev, groups in events.items():
+        for g in groups:
+            lines = [f'[[hooks.{key(ev)}]]']
+            lines += [f'{key(k)} = {val(v)}' for k, v in g.items() if k != 'hooks']
+            for h in g.get('hooks', []):
+                lines += ['', f'[[hooks.{key(ev)}.hooks]]']
+                lines += [f'{key(k)} = {val(v)}' for k, v in h.items()]
+            blocks.append('\n'.join(lines))
+    return '\n\n'.join(blocks)
+
+def git_clean_tracked(p):
+    try:
+        subprocess.run(['git', 'ls-files', '--error-unmatch', p], check=True, capture_output=True)
+        return subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', p], capture_output=True).returncode == 0
+    except Exception:
+        return False
+
+def codex():
+    tp, jp = '.codex/config.toml', '.codex/hooks.json'
+    if os.path.isfile(tp):
+        text = read(tp)
+        try:
+            existing = tomllib.loads(text).get('hooks', {})
+        except Exception as e:
+            warn(f'{tp}: cannot parse ({e}); add the hook by hand')
+            return
+        have = commands(existing)
+        new = {}
+        consolidate = False
+        if os.path.isfile(jp):
+            try:
+                jd = json.loads(read(jp))
+                jh = jd.get('hooks', {})
+                assert isinstance(jh, dict)
+                for ev, groups in jh.items():
+                    for g in groups:
+                        cmds = [h.get('command') for h in g.get('hooks', [])]
+                        if cmds and all(c in have for c in cmds):
+                            continue
+                        new.setdefault(ev, []).append(g)
+                consolidate = True
+            except Exception as e:
+                warn(f'{jp}: cannot be consolidated into {tp} ({e}); do it by hand')
+        if not has_restore(existing) and not any('restore-skills' in c for c in commands(new)):
+            new.setdefault('SessionStart', []).append(
+                {'matcher': MATCHER, 'hooks': [{'type': 'command', 'command': CMD_CODEX}]})
+        try:
+            body = toml_blocks(new)
+            new_text = text.rstrip('\n') + '\n\n' + body + '\n' if body else text
+            parsed = tomllib.loads(new_text).get('hooks', {})
+            assert commands(new) <= commands(parsed)
+        except Exception as e:
+            warn(f'{tp}: cannot merge hooks safely ({e}); add the hook by hand')
+            return
+        if body:
+            if APPLY:
+                write(tp, new_text)
+            out.append(('M', tp))
+        if consolidate and os.path.isfile(jp):
+            extra = set(json.loads(read(jp))) - {'hooks'}
+            if extra:
+                warn(f'{jp} has other keys ({", ".join(sorted(extra))}) not carried over: file kept')
+            elif git_clean_tracked(jp):
+                if APPLY:
+                    os.remove(jp)
+                out.append(('D', jp))
+            else:
+                if APPLY:
+                    os.rename(jp, jp + '.bak')
+                out.append(('B', jp))
+    elif os.path.isfile(jp):
+        merge_json(jp, CMD_CODEX)
+
+for p in ('.claude/settings.json', '.claude/settings.local.json'):
+    if os.path.isfile(p):
+        merge_json(p, CMD_CLAUDE)
+codex()
+for st, p in out:
+    print(st, p)
+PY
+}
+
+# ignore_missing: baseline .gitignore entries that git does not already ignore (any equivalent
+# syntax counts: dir/, dir/*, **/dir...). Prints one entry per line. Needs an existing .gitignore.
+ignore_missing() {
+  [[ -f .gitignore ]] || return 0
+  local l p
+  for l in ".specstory/" ".claude/settings.local.json" ".claude/worktrees/" ".env" ".claude/skills/" ".agents/skills/"; do
+    p=${l%/}; [[ $l == */ ]] && p="$p/.probe"
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      git check-ignore -q --no-index -- "$p" || print -r -- "$l"
+    else
+      grep -qxF -- "$l" .gitignore || print -r -- "$l"
+    fi
+  done
+}
+
+# ============================================================================
+# AUDIT MODE: report, ask, add, commit
+# ============================================================================
+if (( AUDIT )); then
+  local -a missing hookfix chosen touched cfiles ignfix
+  missing=( ${(f)"$(cd "$STAGE" && find . -type f | sed 's|^\./||' | LC_ALL=C sort)"} )
+  have python3 && hookfix=( ${(f)"$(hook_fix check)"} )
+  ignfix=( ${(f)"$(ignore_missing)"} )
+  npresent=$(wc -l < "$PRESENT_LOG" | tr -d ' ')
+  info "Baseline files already present or equivalent: $npresent"
+
+  if (( ! $#missing && ! $#hookfix && ! $#ignfix )); then
+    info "Nothing missing: the baseline is complete."
+    exit 0
+  fi
+
+  if (( $#missing )); then
+    info "Missing files ($#missing):"
+    i=0; for f in $missing; do i=$((i+1)); printf '  %2d) %s\n' $i "$f"; done
+  fi
+  if (( $#hookfix )); then
+    info "Restore-skills hook to integrate into existing files ($#hookfix):"
+    for f in $hookfix; do
+      case ${f%% *} in
+        M) info "  ~ ${f#* }" ;;
+        D) info "  - ${f#* } (consolidated into .codex/config.toml, then removed)" ;;
+        B) info "  - ${f#* } (consolidated into .codex/config.toml, kept as .bak)" ;;
+      esac
+    done
+  fi
+
+  if (( $#ignfix )); then
+    info ".gitignore entries to add ($#ignfix): ${(j:, :)ignfix}"
+  fi
+
+  if (( CHECK )); then exit 1; fi
+
+  local ans nums
+  if (( ! YES )); then
+    [[ -t 0 ]] || { echo "Error: non-interactive shell: use -y to apply everything, or --check to only report" >&2; exit 1; }
+  fi
+
+  if (( $#missing )); then
+    if (( YES )); then
+      chosen=( $missing )
+    else
+      read -r "ans?Add [a]ll, [s]elect, [n]one? [a/s/N] "
+      case $ans in
+        [aA]*) chosen=( $missing ) ;;
+        [sS]*)
+          read -r "nums?Numbers (e.g. 1 3 5-7): "
+          for n in ${(f)"$(print -r -- "$nums" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++){ if($i ~ /^[0-9]+-[0-9]+$/){split($i,a,"-"); for(j=a[1];j<=a[2];j++) print j} else if($i ~ /^[0-9]+$/) print $i }}')"}; do
+            (( n >= 1 && n <= $#missing )) && chosen+=( ${missing[n]} )
+          done ;;
+        *) info "Nothing added." ;;
+      esac
+    fi
+    chosen=( ${(u)chosen} )
+    for f in $chosen; do
+      mkdir -p "${f:h}"
+      cp -p "$STAGE/$f" "$f"
+    done
+    (( $#chosen )) && info "Added $#chosen file(s)."
+  fi
+
+  if (( $#hookfix )); then
+    do_hook=1
+    if (( ! YES )); then
+      read -r "ans?Integrate the restore-skills hook into $#hookfix existing file(s)? [Y/n] "
+      [[ $ans == [nN]* ]] && do_hook=0
+    fi
+    if (( do_hook )) && [[ ! -f .claude/hooks/restore-skills.mjs ]]; then
+      warn ".claude/hooks/restore-skills.mjs is missing: hook not integrated"; do_hook=0
+    fi
+    if (( do_hook )); then
+      for f in ${(f)"$(hook_fix apply)"}; do
+        info "  ${f%% *} ${f#* }"
+        [[ ${f%% *} == B ]] || touched+=( ${f#* } )
+      done
+    fi
+  fi
+  if (( $#ignfix )); then
+    do_ign=1
+    if (( ! YES )); then
+      read -r "ans?Add the missing entries to .gitignore? [Y/n] "
+      [[ $ans == [nN]* ]] && do_ign=0
+    fi
+    if (( do_ign )); then
+      [[ -n $(tail -c1 .gitignore) ]] && print >> .gitignore
+      { print -r -- "# Added by create-code-workspace $VERSION"; print -rl -- $ignfix; } >> .gitignore
+      info "  M .gitignore"
+      touched+=( .gitignore )
+    fi
+  fi
+  (( $#chosen || $#touched )) || { info "Nothing selected."; exit 0; }
+
+  # one dedicated commit with exactly these files (git-ignored ones, e.g. settings.local.json, stay out)
+  cfiles=()
+  for f in $chosen $touched; do git check-ignore -q -- "$f" 2>/dev/null || cfiles+=( $f ); done
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if (( ! $#cfiles )); then
+      info "Changed files are git-ignored: nothing to commit."
+    else
+      do_commit=1
+      if (( ! YES )) && [[ -t 0 ]]; then
+        read -r "ans?Create a commit with only these files? [Y/n] "
+        [[ $ans == [nN]* ]] && do_commit=0
+      fi
+      if (( do_commit )); then
+        subj="chore: add missing project baseline files"
+        (( $#chosen )) || subj="chore: restore agent skills in cloud sessions"
+        msg_body="Added by create-code-workspace $VERSION (audit mode, type: $TYPE):
+$(for f in $cfiles; do print -r -- "- $f"; done)"
+        if git add -A -- $cfiles && git commit -q -m "$subj" -m "$msg_body" -- $cfiles; then
+          info "Committed: $(git log -1 --format='%h %s')"
+        else
+          warn "commit failed: the files are added and staged; commit them manually (hook or identity problem?)"
+        fi
+      else
+        info "Files changed without committing."
+      fi
+    fi
+  else
+    info "Not a git repository: files changed, no commit created."
+  fi
+
+  # non-modifying hints
+  info ""
+  info "Hints (nothing below was changed):"
+  ignfix=( ${(f)"$(ignore_missing)"} )
+  for l in $ignfix; do info "  - .gitignore does not ignore: $l"; done
+  typeset sf
+  for sf in .claude/settings.json .claude/settings.local.json .codex/hooks.json .codex/config.toml; do
+    [[ -f $sf ]] && ! grep -q restore-skills "$sf" && info "  - $sf exists without the restore-skills SessionStart hook (see .claude/hooks/restore-skills.mjs)"
+  done
+  if [[ -f .gitmessage.txt ]] && [[ -z $(git config commit.template 2>/dev/null) ]]; then
+    info "  - enable the commit template: git config commit.template .gitmessage.txt"
+  fi
+  if (( ${chosen[(Ie)lefthook.yml]} )) && have lefthook; then info "  - install hooks: lefthook install"; fi
+  if [[ -f package.json ]]; then
+    for s in typecheck lint format:check test; do
+      node -e "process.exit(require('./package.json').scripts?.['$s']?0:1)" 2>/dev/null || info "  - package.json has no '$s' script: scripts/verify skips it"
+    done
+  fi
+  todo=$(grep -l 'TODO' $chosen 2>/dev/null | wc -l | tr -d ' ')
+  (( todo )) && info "  - $todo added file(s) contain TODO placeholders to fill in (grep -rn TODO .)"
+  exit 0
+fi
+
+# -------------------------------------------------------------------- git ---
+if (( DO_GIT )) && have git; then
+  [[ -d .git ]] || git init -q -b main
+  git config commit.template .gitmessage.txt
+  if (( HOOKS )) && have lefthook && [[ -f lefthook.yml ]]; then lefthook install >/dev/null 2>&1 || warn "lefthook install failed"; fi
+  git add -A
+  if git diff --cached --quiet; then :; else
+    git commit -q -m "chore: scaffold project" || warn "initial commit failed (git user.name/email not set?)"
+  fi
+  if [[ -n $GITHUB ]]; then
+    if [[ $HOST != github ]]; then warn "--github needs --host github: skipped"
+    elif have gh; then gh repo create "$NAME" --"$GITHUB" --source=. --remote=origin --push || warn "gh repo create failed"
+    else warn "gh CLI not found: skipping GitHub repo creation"; fi
+  fi
+fi
+
+[[ -x $CONFIG_DIR/post.zsh ]] && zsh "$CONFIG_DIR/post.zsh" "$TARGET_DIR" "$TYPE"
+
+info "Created $TARGET_DIR/$NAME.code-workspace"
+todo=$(grep -rIl 'TODO' --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=target --exclude-dir=.venv . 2>/dev/null | wc -l | tr -d ' ')
+(( todo )) && info "$todo file(s) contain TODO placeholders to fill in (grep -rn TODO .)"
+if (( HOOKS )) && [[ -f lefthook.yml ]] && ! have lefthook; then info "Hooks: install lefthook, then run 'lefthook install'"; fi
+
+if (( OPEN )); then
+  if ! have code; then
+    echo "Error: 'code' CLI not found on PATH." >&2
+    echo "In VS Code, run 'Shell Command: Install code command in PATH' from the Command Palette." >&2
+    exit 1
+  fi
+  code --new-window "$TARGET_DIR/$NAME.code-workspace"
+fi

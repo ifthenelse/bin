@@ -1,0 +1,36 @@
+#!/bin/sh
+# claude-auto — run claude with the profile of the nearest .claude-profile file (CLAUDE_CONFIG_DIR).
+VERSION="1.0.0"
+
+# Only a lone flag is handled here; any other argument list goes to claude untouched.
+if [ $# -eq 1 ]; then
+  case $1 in
+    -h|--help)
+      cat <<EOF
+Usage: claude-auto [claude arguments...]
+
+Run claude with CLAUDE_CONFIG_DIR=~/.claude-<profile>, where <profile> is the first line of
+the nearest .claude-profile file in the current folder or a parent. Without one, plain claude.
+Every argument is passed to claude, except a lone -h/--help or -v/--version, which show this
+wrapper's own help and version (use 'claude --help' / 'claude --version' for claude's).
+
+Options:
+  -h, --help       Show this help and exit
+  -v, --version    Show the version and exit
+EOF
+      exit 0 ;;
+    -v|--version) echo "claude-auto $VERSION"; exit 0 ;;
+  esac
+fi
+
+dir=$PWD
+while :; do
+  if [ -f "$dir/.claude-profile" ]; then
+    read -r profile < "$dir/.claude-profile"
+    [ -n "$profile" ] && export CLAUDE_CONFIG_DIR="$HOME/.claude-$profile"
+    break
+  fi
+  [ "$dir" = / ] && break
+  dir=$(dirname "$dir")
+done
+exec claude "$@"

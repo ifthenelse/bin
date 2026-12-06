@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# claude-mv OLD NEW [options] — move a project folder and its Claude Code history.
+# Thin wrapper around ai-sessions (keep both in the same PATH directory).
+VERSION="1.0.0"
+
+case "${1:-}" in
+  -h|--help)
+    cat <<EOF
+Usage: claude-mv [options] OLD NEW
+
+Move the project folder OLD to NEW and keep its Claude Code history attached
+(wrapper around: ai-sessions mv --claude). All other options are passed to ai-sessions;
+run 'ai-sessions mv --help' for the full list.
+
+Options:
+  -h, --help       Show this help and exit
+  -v, --version    Show the version and exit
+EOF
+    exit 0 ;;
+  -v|--version) echo "claude-mv $VERSION"; exit 0 ;;
+esac
+
+exec ai-sessions mv --claude "$@"

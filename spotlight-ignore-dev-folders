@@ -1,0 +1,325 @@
+#!/bin/zsh
+
+set -euo pipefail
+
+VERSION="1.3.0"
+SCRIPT_NAME="${0:t}"
+
+DRY_RUN=0
+EXPERIMENTAL_FILES=0
+ROOT="$PWD"
+
+JOBS="${SPOTLIGHT_IGNORE_JOBS:-$(sysctl -n hw.logicalcpu 2>/dev/null || echo 4)}"
+
+TARGET_DIR_NAMES=(
+  "node_modules"
+  ".next"
+  "dist"
+  "build"
+  "out"
+  "coverage"
+  ".nyc_output"
+  ".turbo"
+  ".cache"
+  ".parcel-cache"
+  ".vite"
+  ".nuxt"
+  ".output"
+  ".svelte-kit"
+  ".angular"
+  ".specstory"
+  ".vscode-test"
+  "__tests__"
+  "__pycache__"
+  ".pytest_cache"
+  ".mypy_cache"
+  ".ruff_cache"
+  ".tox"
+  ".nox"
+  ".venv"
+  "venv"
+  "env"
+  ".env"
+  "*.js.map"
+  "*.css.map"
+  ".gradle"
+  "target"
+  ".wrangler"
+  ".astro"
+  "playwright-report"
+  "test-results"
+)
+
+GENERATED_FILE_PATTERNS=(
+  "*.d.ts"
+  "*.tsbuildinfo"
+  ".eslintcache"
+  ".stylelintcache"
+  ".coverage"
+  "coverage-final.json"
+)
+
+print_version() {
+  echo "$SCRIPT_NAME $VERSION"
+}
+
+print_help() {
+  cat <<EOF
+Usage:
+  $SCRIPT_NAME [options] [root-path]
+
+Description:
+  Recursively scans a root directory and marks common development cache,
+  build, virtualenv, and generated output folders so Spotlight should ignore them.
+
+  By default, the root path is the current directory.
+
+Options:
+  -h, --help
+      Show this help message.
+
+  -v, --version
+      Print script version.
+
+  -n, --dry-run
+      Show what would be changed, but do not create markers, do not set xattrs,
+      and do not refresh Spotlight metadata.
+
+  --experimental-files
+      Also hide matching generated files using the extended attribute:
+      com.apple.metadata:kMDItemSupportFileType
+
+      This is not Apple’s official Spotlight Privacy API. Use only if you accept
+      undocumented behavior.
+
+Environment:
+  SPOTLIGHT_IGNORE_JOBS=<number>
+      Number of parallel operations. Defaults to detected logical CPUs.
+
+Examples:
+  $SCRIPT_NAME
+      Scan from the current directory.
+
+  $SCRIPT_NAME ~/Projects
+      Scan from ~/Projects.
+
+  $SCRIPT_NAME --dry-run ~/Projects
+      Preview matching folders without changing anything.
+
+  $SCRIPT_NAME --experimental-files ~/Projects
+      Mark folders and also apply experimental hiding to generated files.
+
+  SPOTLIGHT_IGNORE_JOBS=8 $SCRIPT_NAME ~/Projects
+      Use 8 parallel workers.
+
+Ignored folder names:
+  ${TARGET_DIR_NAMES[*]}
+
+Experimental generated file patterns:
+  ${GENERATED_FILE_PATTERNS[*]}
+EOF
+}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+    -h|--help)
+      print_help
+      exit 0
+      ;;
+
+    -v|--version)
+      print_version
+      exit 0
+      ;;
+
+    -n|--dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+
+    --experimental-files)
+      EXPERIMENTAL_FILES=1
+      shift
+      ;;
+
+    --)
+      shift
+      break
+      ;;
+
+    -*)
+      die "unknown option: $1"
+      ;;
+
+    *)
+      ROOT="$1"
+      shift
+
+      if (( $# > 0 )); then
+        die "only one root path is allowed"
+      fi
+      ;;
+  esac
+done
+
+[[ -d "$ROOT" ]] || die "root path does not exist or is not a directory: $ROOT"
+
+ROOT="$(cd "$ROOT" && pwd -P)"
+
+[[ "$JOBS" == <-> ]] || JOBS=4
+(( JOBS > 0 )) || JOBS=4
+
+echo "Script: $SCRIPT_NAME $VERSION"
+echo "Root: $ROOT"
+echo "Dry run: $DRY_RUN"
+echo "Experimental files: $EXPERIMENTAL_FILES"
+echo "Parallel jobs: $JOBS"
+echo
+
+DIR_NAME_EXPR=()
+
+for dir_name in "${TARGET_DIR_NAMES[@]}"; do
+  if (( ${#DIR_NAME_EXPR[@]} > 0 )); then
+    DIR_NAME_EXPR+=("-o")
+  fi
+
+  DIR_NAME_EXPR+=("-name" "$dir_name")
+done
+
+FILE_NAME_EXPR=()
+
+for file_pattern in "${GENERATED_FILE_PATTERNS[@]}"; do
+  if (( ${#FILE_NAME_EXPR[@]} > 0 )); then
+    FILE_NAME_EXPR+=("-o")
+  fi
+
+  FILE_NAME_EXPR+=("-name" "$file_pattern")
+done
+
+DIRS_TMP="$(mktemp -t spotlight-ignore-dirs.XXXXXX)"
+FILES_TMP="$(mktemp -t spotlight-ignore-files.XXXXXX)"
+
+trap 'rm -f "$DIRS_TMP" "$FILES_TMP"' EXIT INT TERM
+
+find "$ROOT" \
+  \( \
+    -type d \
+    \( "${DIR_NAME_EXPR[@]}" \) \
+    -print0 \
+    -prune \
+  \) \
+  -o \
+  \( \
+    -type d \
+    ! -path "$ROOT" \
+    -exec test -f "{}/.metadata_never_index" \; \
+    -prune \
+  \) > "$DIRS_TMP"
+
+DIR_MATCH_COUNT=0
+
+while IFS= read -r -d $'\0' _dir; do
+  (( ++DIR_MATCH_COUNT ))
+done < "$DIRS_TMP"
+
+echo "Matching folders found: $DIR_MATCH_COUNT"
+
+if (( DRY_RUN )); then
+  echo
+  echo "Dry run. Folders that would be marked:"
+
+  while IFS= read -r -d $'\0' dir; do
+    echo "Would mark folder: $dir"
+  done < "$DIRS_TMP"
+else
+  if (( DIR_MATCH_COUNT > 0 )); then
+    echo
+    echo "Creating .metadata_never_index markers..."
+
+    xargs -0 -n 1 -P "$JOBS" sh -c '
+      for dir do
+        touch "$dir/.metadata_never_index"
+      done
+    ' sh < "$DIRS_TMP"
+
+    echo "Folder markers created or already present."
+  fi
+fi
+
+if (( EXPERIMENTAL_FILES )); then
+  find "$ROOT" \
+    \( \
+      -type d \
+      ! -path "$ROOT" \
+      \( \
+        \( "${DIR_NAME_EXPR[@]}" \) \
+        -o \
+        -exec test -f "{}/.metadata_never_index" \; \
+      \) \
+      -prune \
+    \) \
+    -o \
+    \( \
+      -type f \
+      \( "${FILE_NAME_EXPR[@]}" \) \
+      -print0 \
+    \) > "$FILES_TMP"
+
+  FILE_MATCH_COUNT=0
+
+  while IFS= read -r -d $'\0' _file; do
+    (( ++FILE_MATCH_COUNT ))
+  done < "$FILES_TMP"
+
+  echo
+  echo "Matching generated files found: $FILE_MATCH_COUNT"
+
+  if (( DRY_RUN )); then
+    echo
+    echo "Dry run. Files that would receive the experimental xattr:"
+
+    while IFS= read -r -d $'\0' file; do
+      echo "Would mark file: $file"
+    done < "$FILES_TMP"
+  else
+    if (( FILE_MATCH_COUNT > 0 )); then
+      echo
+      echo "Applying experimental Spotlight hiding xattr to generated files..."
+
+      xargs -0 -n 50 -P "$JOBS" xattr -w \
+        "com.apple.metadata:kMDItemSupportFileType" \
+        "MDSystemFile" < "$FILES_TMP"
+
+      echo "Experimental file xattrs applied."
+    fi
+  fi
+fi
+
+if (( DRY_RUN )); then
+  echo
+  echo "Dry run. Skipping Spotlight metadata refresh."
+  exit 0
+fi
+
+echo
+echo "Refreshing Spotlight metadata under:"
+echo "$ROOT"
+echo
+
+mdimport "$ROOT" || {
+  echo
+  echo "Warning: mdimport failed."
+  echo "The markers were created, but Spotlight may still show stale cached results."
+  echo "The heavier fallback is:"
+  echo "  sudo mdutil -E /"
+  exit 1
+}
+
+echo
+echo "Done."
+echo "Note: Search Privacy may still look empty. This script does not add entries to that UI list."

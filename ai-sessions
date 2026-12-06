@@ -1,0 +1,616 @@
+#!/usr/bin/env bash
+# ai-sessions — keep Claude Code / Codex chat history attached to project folders.
+#
+#   ai-sessions mv      OLD NEW      rename/move a project folder AND its AI history
+#   ai-sessions orphans              list sessions whose folder no longer exists
+#   ai-sessions adopt   TARGET       attach orphan (or selected) sessions to TARGET
+#
+# Works on macOS (bash 3.2) and Linux. Needs perl; sqlite3 and jq are optional.
+set -eo pipefail
+
+VERSION="2.1.0"
+SCRIPT_NAME="ai-sessions"
+
+CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  CLAUDE_JSON="$CLAUDE_CONFIG_DIR/.claude.json"
+else
+  CLAUDE_JSON="$HOME/.claude.json"
+fi
+CODEX_HOME_DIR="${CODEX_HOME:-$HOME/.codex}"
+BACKUP_ROOT="${AI_SESSIONS_BACKUP_DIR:-$HOME/.ai-sessions-backup}"
+BACKUP_DIR="$BACKUP_ROOT/$(date +%Y%m%d-%H%M%S)"
+
+US=$'\037' # field separator (non-whitespace, so empty fields survive `read`)
+DRY=0
+ASSUME_YES=0
+NO_BACKUP=0
+OS="$(uname -s)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/ai-sessions.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+REF="$TMP/mtime.ref"
+: > "$REF"
+
+# ---------------------------------------------------------------- helpers ---
+die()  { echo "Error: $*" >&2; exit 1; }
+warn() { echo "Warning: $*" >&2; }
+say()  { echo "$*"; }
+need_perl() { command -v perl >/dev/null 2>&1 || die "perl is required"; }
+
+confirm() { # confirm "question"
+  [ "$ASSUME_YES" = 1 ] && return 0
+  [ "$DRY" = 1 ] && return 0
+  [ -t 0 ] || die "non-interactive shell: pass -y to proceed"
+  local r; read -r -p "$1 [y/N] " -n 1 r; echo
+  [[ "$r" =~ ^[Yy]$ ]]
+}
+
+mtime() { # epoch seconds
+  if [ "$OS" = Darwin ]; then stat -f %m "$1"; else stat -c %Y "$1"; fi
+}
+fmt_epoch() { # epoch -> YYYY-MM-DD
+  if [ "$OS" = Darwin ]; then date -r "$1" +%Y-%m-%d; else date -d "@$1" +%Y-%m-%d; fi
+}
+date_to_epoch() { # YYYY-MM-DD -> epoch
+  if [ "$OS" = Darwin ]; then date -j -f %Y-%m-%d "$1" +%s; else date -d "$1" +%s; fi
+}
+
+abs_existing() { (cd "$1" 2>/dev/null && pwd -P); }
+
+abs_lexical() { # absolute path of something that may no longer exist
+  local p="$1" parent base
+  case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#\~/}" ;; esac
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do p="${p%/}"; done
+  parent="${p%/*}"; base="${p##*/}"
+  [ -z "$parent" ] && parent="/"
+  if [ -d "$parent" ]; then
+    parent="$(cd "$parent" && pwd -P)"
+    [ "$parent" = "/" ] && echo "/$base" || echo "$parent/$base"
+  else
+    echo "$p"
+  fi
+}
+
+run() { if [ "$DRY" = 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
+
+backup_path() { # backup_path <file-or-dir>
+  [ "$NO_BACKUP" = 1 ] && return 0
+  [ -e "$1" ] || return 0
+  local dest="$BACKUP_DIR/${1#/}"
+  [ "$DRY" = 1 ] && return 0
+  mkdir -p "$(dirname "$dest")"
+  [ -e "$dest" ] || cp -Rp "$1" "$dest"
+}
+
+# Replace PATH prefix OLD with NEW everywhere in a text file (path-boundary
+# aware, regex-safe, mtime preserved so "most recent session" ordering holds).
+rewrite_paths() { # file old new
+  local f="$1" old="$2" new="$3"
+  [ -f "$f" ] || return 0
+  grep -qF -- "$old" "$f" 2>/dev/null || return 0
+  [ "$DRY" = 1 ] && return 0
+  touch -r "$f" "$REF"
+  OLD="$old" NEW="$new" perl -i -pe 's/\Q$ENV{OLD}\E(?=[\/"\\]|$)/$ENV{NEW}/g' "$f"
+  touch -r "$REF" "$f"
+}
+
+# Force every "cwd" field of a jsonl file to TARGET (used by adopt).
+set_cwd_fields() { # file target
+  local f="$1" target="$2"
+  [ -f "$f" ] || return 0
+  grep -q '"cwd":"' "$f" 2>/dev/null || return 0
+  [ "$DRY" = 1 ] && return 0
+  touch -r "$f" "$REF"
+  NEW="$target" perl -i -pe 's/("cwd":")[^"]*(")/$1.$ENV{NEW}.$2/ge' "$f"
+  touch -r "$REF" "$f"
+}
+
+first_cwd() { # first "cwd" value found in a jsonl file
+  grep -m1 -o '"cwd":"[^"]*"' "$1" 2>/dev/null | head -n1 | sed 's/^"cwd":"//; s/"$//' || true
+}
+
+sql_q() { printf '%s' "$1" | sed "s/'/''/g"; }
+
+# ------------------------------------------------------------ Claude Code ---
+CLAUDE_ENC_MODE="modern"
+
+claude_encode_modern() { printf '%s' "$1" | perl -CS -pe 's/[^A-Za-z0-9]/-/g'; }
+claude_encode_legacy() { printf '%s' "$1" | sed 's/[\/.]/-/g'; }
+claude_encode() {
+  if [ "$CLAUDE_ENC_MODE" = legacy ]; then claude_encode_legacy "$1"; else claude_encode_modern "$1"; fi
+}
+
+# Claude Code derives the folder name from the path. Older builds replaced only
+# "/" and "."; newer ones replace every non-alphanumeric char. Detect which one
+# the existing folders follow.
+claude_detect_encoder() {
+  local d base cwd n=0
+  for d in "$CLAUDE_HOME"/projects/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; base="${d##*/}"
+    cwd="$(dir_first_cwd "$d")"; [ -n "$cwd" ] || continue
+    if [ "$(claude_encode_modern "$cwd")" = "$base" ]; then
+      [ "$(claude_encode_legacy "$cwd")" = "$base" ] || { CLAUDE_ENC_MODE=modern; return; }
+    elif [ "$(claude_encode_legacy "$cwd")" = "$base" ]; then
+      CLAUDE_ENC_MODE=legacy; return
+    fi
+    n=$((n+1)); [ "$n" -gt 40 ] && return
+  done
+}
+
+dir_first_cwd() { # first cwd found among the jsonl files of a project dir
+  local f c
+  for f in "$1"/*.jsonl; do
+    [ -f "$f" ] || continue
+    c="$(first_cwd "$f")"
+    [ -n "$c" ] && { echo "$c"; return; }
+  done
+}
+
+# Real folder a Claude project dir stands for (cwd may be a subfolder, so walk up).
+claude_dir_cwd() { # projdir -> canonical cwd or empty
+  local base="${1##*/}" cwd c
+  cwd="$(dir_first_cwd "$1")"; [ -n "$cwd" ] || return 0
+  c="$cwd"
+  while :; do
+    if [ "$(claude_encode_modern "$c")" = "$base" ] || [ "$(claude_encode_legacy "$c")" = "$base" ]; then
+      echo "$c"; return
+    fi
+    [ "$c" = "/" ] || [ -z "$c" ] && break
+    c="${c%/*}"; [ -z "$c" ] && c="/"
+  done
+  echo "$cwd"
+}
+
+claude_check_len() {
+  local e; e="$(claude_encode "$1")"
+  if [ "${#e}" -gt 200 ]; then
+    warn "path longer than 200 chars: Claude Code adds a hash suffix I can't reproduce ($1)"
+    return 1
+  fi
+}
+
+merge_move_dir() { # src dest
+  local src="$1" dest="$2" x
+  if [ "$DRY" = 1 ]; then echo "  [dry-run] move $src -> $dest"; return; fi
+  if [ ! -e "$dest" ]; then mv "$src" "$dest"; return; fi
+  ( shopt -s dotglob nullglob
+    for x in "$src"/*; do
+      if [ -e "$dest/${x##*/}" ]; then echo "  skip (exists): ${x##*/}"; else mv "$x" "$dest/"; fi
+    done )
+  rmdir "$src" 2>/dev/null || true
+}
+
+mv_claude() { # OLD NEW
+  local old="$1" new="$2" d base cwd newcwd newbase dest count=0
+  [ -d "$CLAUDE_HOME/projects" ] || { say "Claude: no $CLAUDE_HOME/projects, skipping"; return; }
+  claude_detect_encoder
+  say "Claude Code ($CLAUDE_HOME)"
+  for d in "$CLAUDE_HOME"/projects/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"; base="${d##*/}"
+    cwd="$(claude_dir_cwd "$d")"
+    [ -z "$cwd" ] && [ "$base" = "$(claude_encode "$old")" ] && cwd="$old"
+    [ -n "$cwd" ] || continue
+    case "$cwd" in "$old"|"$old"/*) ;; *) continue ;; esac
+    newcwd="$new${cwd#"$old"}"
+    claude_check_len "$newcwd" || continue
+    newbase="$(claude_encode "$newcwd")"
+    dest="$CLAUDE_HOME/projects/$newbase"
+    say "  projects/$base"
+    say "    -> projects/$newbase"
+    backup_path "$d"
+    merge_move_dir "$d" "$dest"
+    if [ "$DRY" = 0 ] && [ -d "$dest" ]; then
+      find "$dest" -name '*.jsonl' -type f | while IFS= read -r f; do rewrite_paths "$f" "$old" "$new"; done
+    fi
+    count=$((count+1))
+  done
+  [ "$count" = 0 ] && say "  no session folders found for $old"
+
+  # per-project settings (trust dialog, allowed tools, MCP approvals) live here
+  if [ -f "$CLAUDE_JSON" ] && grep -qF -- "$old" "$CLAUDE_JSON"; then
+    if grep -qF -- "\"$new\":" "$CLAUDE_JSON"; then
+      warn "$CLAUDE_JSON already has an entry for $new: left untouched, merge by hand if needed"
+    else
+      say "  updating $CLAUDE_JSON"
+      backup_path "$CLAUDE_JSON"
+      rewrite_paths "$CLAUDE_JSON" "$old" "$new"
+    fi
+  fi
+  if [ -f "$CLAUDE_HOME/history.jsonl" ] && grep -qF -- "$old" "$CLAUDE_HOME/history.jsonl"; then
+    say "  updating history.jsonl"
+    backup_path "$CLAUDE_HOME/history.jsonl"
+    rewrite_paths "$CLAUDE_HOME/history.jsonl" "$old" "$new"
+  fi
+}
+
+# ------------------------------------------------------------------ Codex ---
+codex_sqlite_each() { # run a callback for every sqlite file
+  local db
+  for db in "$CODEX_HOME_DIR"/*.sqlite; do [ -f "$db" ] && "$@" "$db"; done
+  return 0
+}
+
+codex_tables_with() { # db column -> table names that have the column
+  local db="$1" col="$2" t
+  sqlite3 -cmd ".timeout 3000" "$db" "select name from sqlite_master where type='table';" 2>/dev/null |
+  while IFS= read -r t; do
+    if [ "$(sqlite3 "$db" "select count(*) from pragma_table_info('$t') where name='$col';" 2>/dev/null)" = 1 ]; then
+      echo "$t"
+    fi
+  done
+}
+
+codex_db_mv() { # db  (uses globals OLD_Q/NEW_Q)
+  local db="$1" t
+  for t in $(codex_tables_with "$db" cwd); do
+    say "  sqlite: ${db##*/}.$t"
+    backup_path "$db"; backup_path "$db-wal"; backup_path "$db-shm"
+    [ "$DRY" = 1 ] && continue
+    sqlite3 -cmd ".timeout 3000" "$db" "UPDATE \"$t\" SET cwd='$NEW_Q' || substr(cwd, length('$OLD_Q')+1) WHERE cwd='$OLD_Q' OR substr(cwd,1,length('$OLD_Q')+1)='$OLD_Q/';" ||
+      warn "could not update $db (is Codex running?)"
+  done
+}
+
+mv_codex() { # OLD NEW
+  local old="$1" new="$2" f n=0
+  [ -d "$CODEX_HOME_DIR" ] || { say "Codex: no $CODEX_HOME_DIR, skipping"; return; }
+  say "Codex ($CODEX_HOME_DIR)"
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    backup_path "$f"
+    rewrite_paths "$f" "$old" "$new"
+    n=$((n+1))
+  done < <(grep -rlF --include='*.jsonl' -- "$old" "$CODEX_HOME_DIR/sessions" "$CODEX_HOME_DIR/archived_sessions" 2>/dev/null || true)
+  say "  rollout files touched: $n"
+
+  if [ -f "$CODEX_HOME_DIR/config.toml" ] && grep -qF -- "$old" "$CODEX_HOME_DIR/config.toml"; then
+    say "  updating config.toml (trusted projects)"
+    backup_path "$CODEX_HOME_DIR/config.toml"
+    rewrite_paths "$CODEX_HOME_DIR/config.toml" "$old" "$new"
+  fi
+
+  if command -v sqlite3 >/dev/null 2>&1; then
+    OLD_Q="$(sql_q "$old")"; NEW_Q="$(sql_q "$new")"
+    codex_sqlite_each codex_db_mv
+  elif ls "$CODEX_HOME_DIR"/*.sqlite >/dev/null 2>&1; then
+    warn "sqlite3 not found: Codex's thread index was not updated (install sqlite3 and re-run)"
+  fi
+}
+
+# --------------------------------------------------------------------- mv ---
+usage_mv() {
+  cat <<EOF
+Usage: $SCRIPT_NAME mv [options] OLD NEW
+
+Move/rename a project folder and carry its Claude Code and Codex history along.
+
+Options:
+  --claude, --codex     only that tool (default: both)
+  --no-move             the folder was ALREADY moved (Finder, VS Code, git mv...):
+                        only fix the history. OLD is the old path (may not exist).
+  --keep-workspace-name do not rename OLD_NAME.code-workspace
+  --no-backup           skip the backup (default: $BACKUP_ROOT/<timestamp>)
+  -n, --dry-run         show what would happen
+  -y, --yes             don't ask for confirmation
+EOF
+}
+
+cmd_mv() {
+  local do_claude=1 do_codex=1 move=1 rename_ws=1 old="" new="" pos=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --claude) do_codex=0 ;;
+      --codex) do_claude=0 ;;
+      --all) ;;
+      --no-move) move=0 ;;
+      --keep-workspace-name) rename_ws=0 ;;
+      --no-backup) NO_BACKUP=1 ;;
+      -n|--dry-run) DRY=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
+      -h|--help) usage_mv; exit 0 ;;
+      -*) die "unknown option $1" ;;
+      *) pos=$((pos+1)); [ $pos = 1 ] && old="$1" || { [ $pos = 2 ] && new="$1" || die "too many arguments"; } ;;
+    esac
+    shift
+  done
+  [ -n "$old" ] && [ -n "$new" ] || { usage_mv; exit 1; }
+  need_perl
+
+  local old_abs new_abs
+  if [ "$move" = 1 ]; then
+    [ -d "$old" ] || die "old directory does not exist: $old (already moved? use --no-move)"
+    old_abs="$(abs_existing "$old")"
+    [ -e "$new" ] && die "new path already exists: $new"
+    new_abs="$(abs_lexical "$new")"
+  else
+    old_abs="$(abs_lexical "$old")"
+    [ -d "$new" ] || die "with --no-move the NEW folder must already exist: $new"
+    new_abs="$(abs_existing "$new")"
+  fi
+  [ "$old_abs" = "$new_abs" ] && die "OLD and NEW are the same path"
+  case "$new_abs" in "$old_abs"/*) die "NEW is inside OLD" ;; esac
+
+  say "From: $old_abs"
+  say "To:   $new_abs"
+  [ "$DRY" = 1 ] && say "(dry run)"
+  if pgrep -x claude >/dev/null 2>&1 || pgrep -x codex >/dev/null 2>&1; then
+    warn "claude/codex appear to be running: quit them (and VS Code extensions) first, they rewrite these files"
+  fi
+  confirm "Proceed?" || { say "Aborted."; exit 1; }
+  [ "$NO_BACKUP" = 0 ] && [ "$DRY" = 0 ] && say "Backup: $BACKUP_DIR"
+
+  if [ "$move" = 1 ]; then
+    run mkdir -p "$(dirname "$new_abs")"
+    run mv "$old_abs" "$new_abs"
+  fi
+
+  [ "$do_claude" = 1 ] && mv_claude "$old_abs" "$new_abs"
+  [ "$do_codex" = 1 ] && mv_codex "$old_abs" "$new_abs"
+
+  # VS Code workspace file named after the folder
+  local ob="${old_abs##*/}" nb="${new_abs##*/}"
+  if [ "$rename_ws" = 1 ] && [ "$ob" != "$nb" ] && [ -f "$new_abs/$ob.code-workspace" ] && [ ! -e "$new_abs/$nb.code-workspace" ]; then
+    say "Renaming $ob.code-workspace -> $nb.code-workspace"
+    run mv "$new_abs/$ob.code-workspace" "$new_abs/$nb.code-workspace"
+  fi
+
+  # git worktrees keep absolute paths
+  if [ "$DRY" = 0 ] && [ -e "$new_abs/.git" ] && command -v git >/dev/null 2>&1; then
+    git -C "$new_abs" worktree repair >/dev/null 2>&1 || true
+  fi
+  say "Done."
+}
+
+# ------------------------------------------------------- collect sessions ---
+# Builds $TMP/all.tsv: agent US file US cwd US mtime
+collect_sessions() { # $1 = which: claude|codex|both
+  local f cwd
+  : > "$TMP/all.tsv"
+  if [ "$1" != codex ] && [ -d "$CLAUDE_HOME/projects" ]; then
+    find "$CLAUDE_HOME/projects" -mindepth 2 -maxdepth 2 -name '*.jsonl' ! -name 'agent-*' -type f 2>/dev/null |
+    while IFS= read -r f; do
+      printf 'claude%s%s%s%s%s%s\n' "$US" "$f" "$US" "$(first_cwd "$f")" "$US" "$(mtime "$f")"
+    done >> "$TMP/all.tsv"
+  fi
+  if [ "$1" != claude ] && [ -d "$CODEX_HOME_DIR/sessions" ]; then
+    find "$CODEX_HOME_DIR/sessions" -name 'rollout-*.jsonl' -type f 2>/dev/null |
+    while IFS= read -r f; do
+      printf 'codex%s%s%s%s%s%s\n' "$US" "$f" "$US" "$(first_cwd "$f")" "$US" "$(mtime "$f")"
+    done >> "$TMP/all.tsv"
+  fi
+}
+
+session_title() { # agent file
+  command -v jq >/dev/null 2>&1 || { basename "$2"; return; }
+  local t=""
+  if [ "$1" = claude ]; then
+    t="$(jq -r 'select(.type=="user") | (.message.content // "") | if type=="string" then . else (map(select(.type=="text")|.text)|join(" ")) end | gsub("\n";" ")' "$2" 2>/dev/null | grep -v '^<' | grep -v '^ *$' | head -n1 | cut -c1-80 || true)"
+  else
+    t="$(jq -r 'select(.type=="event_msg" and .payload.type=="user_message") | .payload.message | gsub("\n";" ")' "$2" 2>/dev/null | grep -v '^ *$' | head -n1 | cut -c1-80 || true)"
+    if [ -z "$t" ]; then
+      t="$(jq -r 'select(.type=="response_item" and .payload.role=="user") | .payload.content[]? | select(.type=="input_text") | .text | gsub("\n";" ")' "$2" 2>/dev/null | grep -v '^<' | grep -v '^# AGENTS' | grep -v '^ *$' | head -n1 | cut -c1-80 || true)"
+    fi
+  fi
+  [ -n "$t" ] && echo "$t" || basename "$2"
+}
+
+filter_orphans() { # in out  (cwd missing on disk or unknown)
+  local agent f cwd mt
+  : > "$2"
+  while IFS="$US" read -r agent f cwd mt; do
+    if [ -z "$cwd" ] || [ ! -d "$cwd" ]; then
+      printf '%s%s%s%s%s%s%s\n' "$agent" "$US" "$f" "$US" "$cwd" "$US" "$mt" >> "$2"
+    fi
+  done < "$1"
+}
+
+# ---------------------------------------------------------------- orphans ---
+usage_orphans() {
+  cat <<EOF
+Usage: $SCRIPT_NAME orphans [--claude|--codex]
+
+List sessions whose working folder no longer exists, grouped by old folder.
+EOF
+}
+
+cmd_orphans() {
+  local which=both
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --claude) which=claude ;; --codex) which=codex ;; --all) which=both ;;
+      -h|--help) usage_orphans; exit 0 ;;
+      *) die "unknown option $1" ;;
+    esac; shift
+  done
+  need_perl
+  collect_sessions "$which"
+  filter_orphans "$TMP/all.tsv" "$TMP/orph.tsv"
+  if [ ! -s "$TMP/orph.tsv" ]; then say "No orphan sessions."; return; fi
+  printf '%-7s %-9s %-10s %s\n' AGENT SESSIONS LAST OLD-FOLDER
+  awk -F"$US" '{k=$1 FS $3; n[k]++; if ($4>m[k]) m[k]=$4} END{for (k in n) print k FS n[k] FS m[k]}' "$TMP/orph.tsv" |
+  sort -t"$US" -k4,4nr |
+  while IFS="$US" read -r agent cwd n m; do
+    printf '%-7s %-9s %-10s %s\n' "$agent" "$n" "$(fmt_epoch "$m")" "${cwd:-<unknown>}"
+  done
+  say ""
+  say "Attach them to a folder with:  $SCRIPT_NAME adopt [--from OLD-FOLDER] [-i] TARGET"
+}
+
+# ------------------------------------------------------------------ adopt ---
+usage_adopt() {
+  cat <<EOF
+Usage: $SCRIPT_NAME adopt [options] TARGET_DIR
+
+Attach sessions to TARGET_DIR so Claude Code / Codex (CLI and VS Code
+extensions) list them again for that folder.
+
+Selection (default: every orphan session):
+  --from PATH         sessions whose old folder is PATH or inside it (even if it still exists)
+  --grep TEXT         only sessions whose transcript contains TEXT (case-insensitive)
+  --since YYYY-MM-DD  only sessions modified on/after that date
+  --claude, --codex   only that tool
+  -i, --interactive   pick from a numbered list
+
+Other:
+  --create            create TARGET_DIR if missing
+  --no-backup         skip backup (default: $BACKUP_ROOT/<timestamp>)
+  -n, --dry-run       show what would happen
+  -y, --yes           don't ask for confirmation
+
+Only local sessions can be attached. Chats made on claude.ai / chatgpt.com
+(web) and Copilot Chat are not stored in these folders.
+EOF
+}
+
+adopt_claude() { # file target
+  local f="$1" target="$2" sid srcdir destdir a
+  sid="$(basename "$f" .jsonl)"; srcdir="$(dirname "$f")"
+  claude_check_len "$target" || return 0
+  destdir="$CLAUDE_HOME/projects/$(claude_encode "$target")"
+  [ "$srcdir" = "$destdir" ] && { say "  already there: $sid"; return 0; }
+  if [ -e "$destdir/$sid.jsonl" ]; then say "  skip (exists in target): $sid"; return 0; fi
+  backup_path "$f"
+  [ -d "$srcdir/$sid" ] && backup_path "$srcdir/$sid"
+  run mkdir -p "$destdir"
+  run mv "$f" "$destdir/"
+  [ -d "$srcdir/$sid" ] && run mv "$srcdir/$sid" "$destdir/"
+  for a in "$srcdir"/agent-*.jsonl; do
+    [ -f "$a" ] && grep -q "\"sessionId\":\"$sid\"" "$a" && { backup_path "$a"; run mv "$a" "$destdir/"; }
+  done
+  if [ "$DRY" = 0 ]; then
+    set_cwd_fields "$destdir/$sid.jsonl" "$target"
+    find "$destdir" \( -path "*/$sid/*" -o -name 'agent-*.jsonl' \) -name '*.jsonl' -type f 2>/dev/null |
+      while IFS= read -r a; do set_cwd_fields "$a" "$target"; done
+    rmdir "$srcdir" 2>/dev/null || true
+  fi
+}
+
+codex_db_adopt() { # db (uses ADOPT_BASE_Q / ADOPT_TARGET_Q)
+  local db="$1" t
+  for t in $(codex_tables_with "$db" cwd); do
+    [ "$(sqlite3 "$db" "select count(*) from pragma_table_info('$t') where name='rollout_path';" 2>/dev/null)" = 1 ] || continue
+    backup_path "$db"; backup_path "$db-wal"; backup_path "$db-shm"
+    [ "$DRY" = 1 ] && continue
+    sqlite3 -cmd ".timeout 3000" "$db" "UPDATE \"$t\" SET cwd='$ADOPT_TARGET_Q' WHERE substr(rollout_path, -length('$ADOPT_BASE_Q'))='$ADOPT_BASE_Q';" ||
+      warn "could not update $db (is Codex running?)"
+  done
+}
+
+adopt_codex() { # file target
+  local f="$1" target="$2"
+  backup_path "$f"
+  set_cwd_fields "$f" "$target"
+  if command -v sqlite3 >/dev/null 2>&1; then
+    ADOPT_BASE_Q="$(sql_q "$(basename "$f")")"; ADOPT_TARGET_Q="$(sql_q "$target")"
+    codex_sqlite_each codex_db_adopt
+  fi
+}
+
+parse_selection() { # "1 3 5-7" | all  -> one number per line
+  if [ "$1" = all ]; then seq 1 "$2"; return; fi
+  echo "$1" | tr ',' ' ' | awk '{for(i=1;i<=NF;i++){ if($i ~ /^[0-9]+-[0-9]+$/){split($i,a,"-"); for(j=a[1];j<=a[2];j++) print j} else if($i ~ /^[0-9]+$/) print $i }}'
+}
+
+cmd_adopt() {
+  local which=both from="" grep_text="" since="" interactive=0 create=0 target=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --from) from="$(abs_lexical "$2")"; shift ;;
+      --grep) grep_text="$2"; shift ;;
+      --since) since="$(date_to_epoch "$2")" || die "bad date: $2"; shift ;;
+      --claude) which=claude ;; --codex) which=codex ;; --all) which=both ;;
+      -i|--interactive) interactive=1 ;;
+      --create) create=1 ;;
+      --no-backup) NO_BACKUP=1 ;;
+      -n|--dry-run) DRY=1 ;;
+      -y|--yes) ASSUME_YES=1 ;;
+      -h|--help) usage_adopt; exit 0 ;;
+      -*) die "unknown option $1" ;;
+      *) [ -z "$target" ] && target="$1" || die "too many arguments" ;;
+    esac; shift
+  done
+  [ -n "$target" ] || { usage_adopt; exit 1; }
+  need_perl
+  if [ ! -d "$target" ]; then
+    [ "$create" = 1 ] && run mkdir -p "$target" || die "target does not exist: $target (use --create)"
+  fi
+  [ -d "$target" ] && target="$(abs_existing "$target")" || target="$(abs_lexical "$target")"
+
+  collect_sessions "$which"
+  # selection
+  local agent f cwd mt keep
+  : > "$TMP/sel.tsv"
+  while IFS="$US" read -r agent f cwd mt; do
+    keep=1
+    if [ -n "$from" ]; then
+      case "$cwd" in "$from"|"$from"/*) ;; *) keep=0 ;; esac
+    else
+      { [ -z "$cwd" ] || [ ! -d "$cwd" ]; } || keep=0
+    fi
+    [ "$cwd" = "$target" ] && keep=0
+    [ -n "$since" ] && [ "$mt" -lt "$since" ] && keep=0
+    [ "$keep" = 1 ] && [ -n "$grep_text" ] && { grep -qiF -- "$grep_text" "$f" 2>/dev/null || keep=0; }
+    [ "$keep" = 1 ] && printf '%s%s%s%s%s%s%s\n' "$agent" "$US" "$f" "$US" "$cwd" "$US" "$mt" >> "$TMP/sel.tsv"
+  done < "$TMP/all.tsv"
+  sort -t"$US" -k4,4nr "$TMP/sel.tsv" -o "$TMP/sel.tsv"
+
+  local total; total="$(wc -l < "$TMP/sel.tsv" | tr -d ' ')"
+  [ "$total" = 0 ] && { say "No matching sessions."; return; }
+
+  if [ "$interactive" = 1 ]; then
+    [ -t 0 ] || die "--interactive needs a terminal"
+    local i=0
+    while IFS="$US" read -r agent f cwd mt; do
+      i=$((i+1))
+      printf '%3d) %-6s %s  %s\n       %s\n' "$i" "$agent" "$(fmt_epoch "$mt")" "${cwd:-<unknown folder>}" "$(session_title "$agent" "$f")"
+    done < "$TMP/sel.tsv"
+    local ans; read -r -p "Numbers to adopt (e.g. 1 3 5-7, 'all', empty = none): " ans
+    [ -n "$ans" ] || { say "Nothing selected."; return; }
+    parse_selection "$ans" "$total" > "$TMP/want.txt"
+    awk 'NR==FNR{w[$1]=1; next} (FNR in w)' "$TMP/want.txt" "$TMP/sel.tsv" > "$TMP/sel2.tsv"
+    mv "$TMP/sel2.tsv" "$TMP/sel.tsv"
+    total="$(wc -l < "$TMP/sel.tsv" | tr -d ' ')"
+    [ "$total" = 0 ] && { say "Nothing selected."; return; }
+  fi
+
+  say "Target: $target"
+  say "Sessions to attach: $total"
+  [ "$interactive" = 0 ] && awk -F"$US" '{k=$1 FS $3; n[k]++} END{for (k in n){split(k,a,FS); printf "  %-6s %3d  from %s\n", a[1], n[k], (a[2]==""?"<unknown>":a[2])}}' "$TMP/sel.tsv"
+  [ "$DRY" = 1 ] && say "(dry run)"
+  if pgrep -x claude >/dev/null 2>&1 || pgrep -x codex >/dev/null 2>&1; then
+    warn "claude/codex appear to be running: quit them first"
+  fi
+  confirm "Proceed?" || { say "Aborted."; exit 1; }
+  [ "$NO_BACKUP" = 0 ] && [ "$DRY" = 0 ] && say "Backup: $BACKUP_DIR"
+
+  while IFS="$US" read -r agent f cwd mt; do
+    if [ "$agent" = claude ]; then adopt_claude "$f" "$target"; else adopt_codex "$f" "$target"; fi
+  done < "$TMP/sel.tsv"
+  say "Done. Reopen the folder in VS Code (or run 'claude --resume' / 'codex resume' there)."
+}
+
+# ------------------------------------------------------------------- main ---
+usage() {
+  cat <<EOF
+$SCRIPT_NAME $VERSION — keep Claude Code / Codex history attached to your project folders
+
+  $SCRIPT_NAME mv [opts] OLD NEW       rename/move a folder together with its AI history
+  $SCRIPT_NAME orphans                 list sessions whose folder no longer exists
+  $SCRIPT_NAME adopt [opts] TARGET     attach orphan/selected sessions to TARGET
+
+Run "$SCRIPT_NAME <command> --help" for options.
+Env: CLAUDE_CONFIG_DIR, CODEX_HOME, AI_SESSIONS_BACKUP_DIR
+EOF
+}
+
+case "${1:-}" in
+  mv) shift; cmd_mv "$@" ;;
+  orphans) shift; cmd_orphans "$@" ;;
+  adopt) shift; cmd_adopt "$@" ;;
+  -v|--version) echo "$SCRIPT_NAME $VERSION" ;;
+  -h|--help|"") usage ;;
+  *) echo "Unknown command: $1" >&2; usage; exit 1 ;;
+esac

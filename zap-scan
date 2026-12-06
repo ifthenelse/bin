@@ -1,0 +1,74 @@
+#!/usr/bin/env zsh
+
+set -euo pipefail
+
+SCRIPT_NAME=${0:t}
+VERSION="1.0.0"
+
+usage() {
+  cat <<EOF
+Usage: $SCRIPT_NAME [options] <domain> [timeout_minutes]
+
+Run a ZAP baseline scan (Docker) against https://<domain>. The HTML report is written
+to ~/zap-work/. timeout_minutes defaults to 5.
+
+Options:
+  -h, --help       Show this help and exit
+  -v, --version    Show the version and exit
+EOF
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -v|--version) print -r -- "$SCRIPT_NAME $VERSION"; exit 0 ;;
+esac
+
+# --- CHECK DEPENDENCIES ---
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: docker not found."
+  echo "Install Docker:"
+  echo "  brew install --cask docker"
+  exit 1
+fi
+
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: Docker daemon not running."
+  echo "Start Docker Desktop and retry."
+  exit 1
+fi
+
+# --- INPUT VALIDATION ---
+if [[ $# -lt 1 ]]; then
+  echo "ERROR: domain is required"
+  echo "Usage: $SCRIPT_NAME <domain> [timeout_minutes] (try --help)"
+  exit 1
+fi
+
+DOMAIN="$1"
+TIMEOUT="${2:-5}"
+
+# --- NORMALIZE DOMAIN ---
+TARGET="https://${DOMAIN}"
+DOMAIN_SAFE="${DOMAIN//./_}"
+
+# --- TIMESTAMP ---
+TIMESTAMP="$(date -u +"%Y%m%d%H%M%SZ")"
+
+# --- WORKDIR ---
+WORKDIR="$HOME/zap-work"
+mkdir -p "$WORKDIR"
+
+# --- OUTPUT FILE ---
+REPORT_FILE="report-${DOMAIN_SAFE}-${TIMESTAMP}.html"
+
+# --- EXECUTION ---
+docker run -t \
+  -v "${WORKDIR}:/zap/wrk" \
+  ghcr.io/zaproxy/zaproxy:stable zap-baseline.py \
+  -t "${TARGET}" \
+  -r "${REPORT_FILE}" \
+  -d -m "${TIMEOUT}"
+
+# --- OUTPUT ---
+echo "Report generated:"
+echo "${WORKDIR}/${REPORT_FILE}"

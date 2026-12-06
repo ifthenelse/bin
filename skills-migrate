@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# List the skills used in a project's Claude Code and Codex chat history (with call counts), print
+# `npx skills add` commands to install them at project level, and offer to run them.
+# Usage: skills-migrate [-p project_dir] [-s session_id] [--skills a,b,c] [-h] [-v]
+set -euo pipefail
+
+VERSION="1.3.0"
+
+usage() {
+  cat <<'EOF'
+Usage: skills-migrate [options]
+
+List the skills used in the Claude Code and Codex chat history of a project folder
+(call counts per tool), print the `npx skills add` commands that install them at
+project level, and offer to run them.
+
+With no options it works on the current folder: it finds the Claude Code and Codex
+sessions started in that folder or below it (subfolders, git worktrees), reads all
+of them, and continues from there.
+
+Options:
+  -p, --project DIR   Project folder (default: current directory)
+  -s, --session ID    Only the session whose file name contains ID (Claude or Codex)
+      --skills LIST   Skip the history scan and use these skills instead (comma or space
+                      separated, a leading / is ignored, repeatable). For skills used in
+                      sessions that are not stored locally. Installed with -a claude-code.
+  -h, --help          Show this help message and exit
+  -v, --version       Show the version and exit
+
+Where it looks:
+  Claude Code   projects/ under ~/.claude, $CLAUDE_CONFIG_DIR, and the profile named
+                in the nearest .claude-profile file (~/.claude-<profile>)
+  Codex         sessions/ and archived_sessions/ under $CODEX_HOME (default ~/.codex)
+  Cloud sessions (Claude Code on the web, ids like session_01...) are not stored here:
+  use --skills for those.
+
+What counts as "used":
+  Claude Code   Skill tool calls, and skills typed as a slash command
+  Codex         tool calls that read .../skills/<name>/SKILL.md
+  Codex skills triggered without reading their file are not detected.
+
+What is not installed with npx:
+  Plugin skills (name containing ':') and Claude Code's built-in skills (security-review,
+  review, init, simplify, ...) are listed as comments. A built-in name that has a source in
+  ~/.agents/.skill-lock.json is treated as your own skill and installed.
+
+Source repos come from ~/.agents/.skill-lock.json; unknown ones are left as comments.
+
+Requirements: jq, and npx to run the install commands.
+EOF
+}
+
+proj="$PWD"; session=""; manual=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    -h|--help) usage; exit 0 ;;
+    -v|--version) echo "skills-migrate $VERSION"; exit 0 ;;
+    -p|--project|-s|--session|--skills)
+      [ $# -ge 2 ] || { echo "Error: $1 needs a value" >&2; exit 2; }
+      case $1 in
+        -p|--project) proj=$2 ;;
+        -s|--session) session=${2%.jsonl} ;;
+        *) manual="$manual"$'\n'"$(printf %s "$2" | tr ', ' '\n\n' | sed 's|^/||')" ;;
+      esac
+      shift ;;
+    *) echo "Error: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+command -v jq >/dev/null || { echo "jq is required" >&2; exit 1; }
+[ -d "$proj" ] || { echo "Error: not a directory: $proj" >&2; exit 1; }
+proj=$(cd "$proj" && pwd -P)
+
+# First "cwd" recorded in the given jsonl files (any Claude line; Codex session_meta).
+first_cwd() { grep -h -m1 -o '"cwd":"[^"]*"' "$@" 2>/dev/null | head -n1 | sed 's/^"cwd":"//; s/"$//' || true; }
+# True if $1 is the project folder or sits below it (subfolder, git worktree).
+in_proj() { [ "$1" = "$proj" ] || [[ $1 == "$proj"/* ]]; }
+
+# Reads the chat history of $proj and sets $summary (total, claude, codex, name per line).
+scan_history() {
+  # --- Find the sessions attached to this folder -----------------------------------------
+  local roots="$HOME/.claude" d f cwd root p
+  add_root() { case $'\n'$roots$'\n' in *$'\n'"$1"$'\n'*) ;; *) roots="$roots"$'\n'"$1" ;; esac; }
+  [ -z "${CLAUDE_CONFIG_DIR:-}" ] || add_root "${CLAUDE_CONFIG_DIR%/}"
+  d=$proj   # same .claude-profile convention as claude-auto
+  while :; do
+    if [ -f "$d/.claude-profile" ]; then
+      read -r p < "$d/.claude-profile" || true
+      [ -z "${p:-}" ] || add_root "$HOME/.claude-$p"
+      break
+    fi
+    [ "$d" = / ] && break
+    d=$(dirname "$d")
+  done
+
+  local enc claude_files="" codex_files="" codex_home
+  enc=$(printf %s "$proj" | sed 's/[^A-Za-z0-9]/-/g')   # Claude's folder naming, used only if a folder has no cwd
+  while IFS= read -r root; do
+    [ -d "$root/projects" ] || continue
+    for d in "$root"/projects/*/; do
+      d=${d%/}; [ -d "$d" ] || continue
+      cwd=$(first_cwd "$d"/*.jsonl)
+      if [ -n "$cwd" ]; then in_proj "$cwd" || continue; else [ "${d##*/}" = "$enc" ] || continue; fi
+      for f in "$d"/*.jsonl; do
+        [ -f "$f" ] || continue
+        [ -z "$session" ] || [[ $f == *"$session"* ]] || continue
+        claude_files="$claude_files$f"$'\n'
+      done
+    done
+  done <<< "$roots"
+
+  codex_home=${CODEX_HOME:-$HOME/.codex}
+  while IFS= read -r f; do
+    cwd=$(first_cwd "$f")
+    [ -n "$cwd" ] && in_proj "$cwd" || continue
+    [ -z "$session" ] || [[ $f == *"$session"* ]] || continue
+    codex_files="$codex_files$f"$'\n'
+  done < <(find "$codex_home/sessions" "$codex_home/archived_sessions" -name 'rollout-*.jsonl' -type f 2>/dev/null)
+
+  local n_claude n_codex
+  n_claude=$(printf %s "$claude_files" | grep -c . || true)
+  n_codex=$(printf %s "$codex_files" | grep -c . || true)
+  echo "Project: $proj"
+  echo "  Claude Code: $n_claude session(s)"
+  echo "  Codex:       $n_codex session(s)"
+  [ $((n_claude + n_codex)) -gt 0 ] || { echo "No Claude Code or Codex history found for this folder." >&2; exit 1; }
+
+  # --- Collect the skill names -----------------------------------------------------------
+  # Claude: Skill tool calls, plus a typed /skill (a <command-name> message directly followed by the
+  # "Base directory for this skill" meta message, which keeps built-ins like /model out).
+  local claude_jq='
+def txt: .message.content | if type=="string" then . else ([.[]? | .text? // empty] | join("\n")) end;
+foreach (inputs | fromjson?) as $m ({p:null,o:null};
+  ($m | if .type=="user" then txt else "" end) as $t
+  | if ($t | test("<command-name>/[^<]+</command-name>")) then {p:($t | capture("<command-name>/(?<n>[^<]+)</command-name>").n), o:null}
+    elif .p != null and $m.isMeta == true and ($t | startswith("Base directory for this skill:")) then {p:null, o:.p}
+    else {p:null, o:null} end;
+  (.o // empty),
+  ($m | select(.type=="assistant") | .message.content[]? | select(.type=="tool_use" and .name=="Skill") | .input.skill))'
+
+  # Codex: tool calls whose text contains a path ending in skills/<name>/SKILL.md (plugin cache = plugin skill).
+  local codex_jq='fromjson? | select(.type=="response_item") | .payload
+  | select(.type=="function_call" or .type=="custom_tool_call" or .type=="local_shell_call")
+  | (.arguments // .input // .action // "" | tostring)
+  | capture("(?<p>[^ \"\\\\]*)skills/(?<n>[^/ \"\\\\]+)/SKILL\\.md"; "g")
+  | if (.p | test("/plugins/")) then "plugin:" + .n else .n end'
+
+  nul() { printf %s "$1" | tr '\n' '\0'; }
+  local claude_used="" codex_used=""
+  if [ "$n_claude" -gt 0 ]; then
+    claude_used=$(nul "$claude_files" | xargs -0 grep -h -A1 -E '"name":"Skill"|<command-name>/' 2>/dev/null \
+      | jq -n -R -r "$claude_jq" | sed 's/^/claude /' || true)
+  fi
+  if [ "$n_codex" -gt 0 ]; then
+    codex_used=$(nul "$codex_files" | xargs -0 grep -h -F 'SKILL.md' 2>/dev/null \
+      | jq -R -r "$codex_jq" | sed 's/^/codex /' || true)
+  fi
+
+  summary=$(printf '%s\n%s\n' "$claude_used" "$codex_used" \
+    | awk 'NF{t[$2]++; if($1=="claude")c[$2]++; else x[$2]++} END{for(k in t) printf "%d\t%d\t%d\t%s\n", t[k], c[k], x[k], k}' \
+    | sort -t $'\t' -k1,1nr -k4,4 || true)
+  [ -n "$summary" ] || {
+    echo "No skill usage found in $n_claude Claude Code and $n_codex Codex session(s) stored on this machine."
+    echo "Cloud sessions (Claude Code on the web, project threads, ids like session_01...) keep their transcripts online and are not read."
+    echo "Use --skills a,b,c to give the skill names yourself."
+    exit 0
+  }
+
+  echo; echo "Skills used:"
+  printf '%7s %7s %7s  %s\n' total claude codex skill
+  local t c x name
+  while IFS=$'\t' read -r t c x name; do printf '%7s %7s %7s  %s\n' "$t" "$c" "$x" "$name"; done <<< "$summary"
+  echo
+}
+
+summary=""
+if [ -n "$manual" ]; then
+  echo "Project: $proj"
+  echo "Skills given with --skills (chat history not scanned)"
+  summary=$(printf '%s\n' "$manual" | awk 'NF && !seen[$1]++ {printf "1\t1\t0\t%s\n", $1}')
+  [ -n "$summary" ] || { echo "Error: --skills needs at least one skill name" >&2; exit 2; }
+  echo
+else
+  scan_history
+fi
+
+# shortcut: Claude Code's bundled skills as of 2.1.x; extend when new ones ship
+builtin=" init review security-review code-review simplify verify run loop schedule update-config keybindings-help fewer-permission-prompts claude-api ship steward claude-approvals "
+# shortcut: source lookup assumes ~/.agents/.skill-lock.json has .skills[name].source (undocumented); unknown sources are left as comments
+lock="$HOME/.agents/.skill-lock.json"
+cmds=()
+while IFS=$'\t' read -r _ c x name; do
+  case $name in *:*) echo "# $name: plugin skill, install via its plugin manager, not npx skills"; continue ;; esac
+  src=""
+  [ -f "$lock" ] && src=$(jq -r --arg n "$name" '.skills[$n].source // empty' "$lock" 2>/dev/null || true)
+  if [ -z "$src" ] && [[ $builtin == *" $name "* ]]; then echo "# $name: built-in Claude Code skill, nothing to install"; continue; fi
+  agents=""
+  [ "$c" -gt 0 ] && agents=" -a claude-code"
+  [ "$x" -gt 0 ] && agents="$agents -a codex"
+  if [ -n "$src" ]; then cmds+=("npx skills add $src --skill $name$agents")
+  else echo "# $name: source unknown, run: npx skills add <owner/repo> --skill $name$agents"; fi
+done <<< "$summary"
+
+[ ${#cmds[@]} -gt 0 ] || exit 0
+echo; echo "Project-level install commands (no -g):"; printf '  %s\n' "${cmds[@]}"; echo
+read -r -p "Run them now in $proj? [y/N] " ans
+[[ $ans =~ ^[Yy]$ ]] || { echo "Skipped."; exit 0; }
+cd "$proj"; for c in "${cmds[@]}"; do echo "+ $c"; bash -c "$c"; done
