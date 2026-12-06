@@ -1,0 +1,50 @@
+{
+  "profile": "cli",
+  "name": "bin",
+  "summary": "A toolbox of small command-line scripts for macOS developers who work with Claude Code and Codex: rename a project folder without losing its agent history, bring a repository up to a baseline, and turn the skills you used into project-level installs.",
+  "repo_url": "https://github.com/ifthenelse/bin",
+  "site_url": "",
+  "site_deployment": {},
+  "lang": "en",
+  "labels": {},
+  "release": "",
+  "package_installs": [],
+  "setup": "git clone https://github.com/ifthenelse/bin.git ~/bin\necho 'export PATH=\"$HOME/bin:$PATH\"' >> ~/.zshrc && exec zsh",
+  "example": "ai-sessions mv --dry-run ~/Projects/old-name ~/Projects/new-name\nai-sessions mv ~/Projects/old-name ~/Projects/new-name",
+  "result": "The project folder and its Claude Code history folder are both renamed, and every cwd entry in the history points to the new path.",
+  "code_language": "sh",
+  "sections": [],
+  "evidence": {
+    "summary": [
+      "ai-sessions",
+      "create-code-workspace",
+      "skills-migrate"
+    ],
+    "setup": [
+      "README.md"
+    ],
+    "example": [
+      "ai-sessions"
+    ],
+    "result": [
+      ".agents/showcase/demo/demo.steps"
+    ]
+  },
+  "assets": {
+    "logo": {
+      "path": "assets/logo.svg",
+      "alt": "bin"
+    },
+    "favicon": {
+      "path": "assets/favicon.svg",
+      "alt": "bin"
+    },
+    "demo": {
+      "path": "assets/demo.gif",
+      "alt": "Terminal recording of ai-sessions mv moving a project folder and its Claude Code history",
+      "caption": "ai-sessions mv renames old-name to new-name; the history folder and every cwd entry now point to new-name."
+    }
+  },
+  "llms_txt": false,
+  "schema_type": "SoftwareSourceCode"
+}
