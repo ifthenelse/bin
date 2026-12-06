@@ -8,7 +8,7 @@
 # Works on macOS (bash 3.2) and Linux. Needs perl; sqlite3 and jq are optional.
 set -eo pipefail
 
-VERSION="2.1.0"
+VERSION="2.1.1"
 SCRIPT_NAME="ai-sessions"
 
 CLAUDE_HOME="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
@@ -135,8 +135,9 @@ claude_detect_encoder() {
     elif [ "$(claude_encode_legacy "$cwd")" = "$base" ]; then
       CLAUDE_ENC_MODE=legacy; return
     fi
-    n=$((n+1)); [ "$n" -gt 40 ] && return
+    n=$((n+1)); [ "$n" -gt 40 ] && return 0
   done
+  return 0 # undecided (e.g. only plain paths): keep the default; a non-zero status would abort under set -e
 }
 
 dir_first_cwd() { # first cwd found among the jsonl files of a project dir
