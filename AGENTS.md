@@ -17,6 +17,10 @@ Use skills whenever one fits the task, from **both** places:
 ## DOs
 
 - Bump script versions based on the changes
+- When adding, renaming or removing a script, update in the same change: the `README.md` "What's inside"
+  table, the script table, FAQ and `llms.txt` in `docs/` (the public GitHub Pages site), and the
+  repository About text and topics if the scope changes. Keep every claim verifiable against the script
+  (`--help` output, flags, requirements).
 
 ## DON'Ts
 
