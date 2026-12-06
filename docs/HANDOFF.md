@@ -22,7 +22,7 @@ Execution: step-by-step (user chose "Accept once" for step 1). External writes n
 | 5 | Project page under `docs/` | Pending | Pages not enabled |
 | 6 | SEO / GEO / AEO, repo About and topics | Pending | About is "Content of ~/bin" |
 | 7 | Quality checks | Pending | |
-| 8 | Launch strategy and calendar | Pending | after page is live |
-| 9 | Product Hunt / X / Reddit drafts | Pending | each its own task and approval |
+| 8 | Launch strategy and calendar | Skipped | Maintainer decision 2026-12-06: no launch plan for this repo |
+| 9 | Product Hunt / X / Reddit drafts | Skipped | Maintainer decision 2026-12-06: no launch for this repo |
 
 Publishing, commits, pushes, Pages and settings changes are separate external writes.
